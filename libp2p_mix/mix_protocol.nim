@@ -1087,14 +1087,17 @@ proc preparePath(
 method buildSurb*(
     mixProto: MixProtocol, id: SURBIdentifier, destPeerId: PeerId, exitPeerId: PeerId,
     selector: PathSelector = nil,
+    pathLength: int = DefaultPathLength,
 ): Result[SurbBuild, string] {.
     base, gcsafe, raises: []
 .} =
+  if pathLength < MinPathLength or pathLength > MaxPathLength:
+    return err("unsupported path length")
   let request = PathRequest(
     purpose: PathPurpose.Surb,
-    pathLength: DefaultPathLength,
+    pathLength: pathLength,
     constraints: ?mixProto.pathConstraints(
-      PathPurpose.Surb, DefaultPathLength, destPeerId, exitPeerId
+      PathPurpose.Surb, pathLength, destPeerId, exitPeerId
     ),
   )
   let path = ?mixProto.selectPath(request, selector)
@@ -1129,6 +1132,7 @@ proc buildSurbs(
     destPeerId: PeerId,
     exitPeerId: PeerId,
     selector: PathSelector,
+    pathLength: int,
 ): Result[tuple[surbs: seq[SURB], session: Opt[SurbSession]], string] =
   if numSurbs == 0:
     # Fire-and-forget send: no reply expected, so nothing to register.
@@ -1144,7 +1148,7 @@ proc buildSurbs(
     var id: SURBIdentifier
     mixProto.rng.generate(id)
 
-    var built = mixProto.buildSurb(id, destPeerId, exitPeerId, selector).valueOr:
+    var built = mixProto.buildSurb(id, destPeerId, exitPeerId, selector, pathLength).valueOr:
       # Release whatever this group already registered; a partially built
       # group can never receive a usable reply.
       session.release()
@@ -1175,8 +1179,11 @@ proc prepareMsgWithSurbs(
     destPeerId: PeerId,
     exitPeerId: PeerId,
     selector: PathSelector,
+    pathLength: int,
 ): Result[tuple[msg: seq[byte], session: Opt[SurbSession]], string] =
-  let built = mixProto.buildSurbs(incoming, numSurbs, destPeerId, exitPeerId, selector).valueOr:
+  let built = mixProto.buildSurbs(
+    incoming, numSurbs, destPeerId, exitPeerId, selector, pathLength
+  ).valueOr:
     return err(error)
   let serialized = serializeMessageWithSURBs(msg, built.surbs).valueOr:
     built.session.get(nil).release()
@@ -1348,18 +1355,19 @@ proc init*(T: typedesc[MixDestination], p: PeerId, address: MultiAddress): T =
   MixDestination.forwardToAddr(p, address)
 
 proc createSurb*(
-    mixProto: MixProtocol, destination: MixDestination, selector: PathSelector = nil
+    mixProto: MixProtocol, destination: MixDestination, selector: PathSelector = nil,
+    pathLength: int = DefaultPathLength,
 ): Result[SurbBuild, string] =
   ## Create a reply block that returns to this Mix node. The destination is
-  ## excluded from the independently selected return path. Move the credential
-  ## into its owner and wipe it on use, by credentialsExpireAt when present,
-  ## or on shutdown, whichever comes first.
+  ## excluded from the independently selected return path. Use a caller-owned
+  ## selector for related sends and SURBs; nil uses the default.
+  ## pathLength counts all mix hops, including this node as the return endpoint.
   if destination.kind != MixNode:
     return err("SURBs require exit == destination")
 
   var id: SURBIdentifier
   mixProto.rng.generate(id)
-  mixProto.buildSurb(id, destination.peerId, destination.peerId, selector)
+  mixProto.buildSurb(id, destination.peerId, destination.peerId, selector, pathLength)
 
 proc sendLocal(
     mixProto: MixProtocol,
@@ -1371,12 +1379,15 @@ proc sendLocal(
     useLegacySurbEnvelope: bool,
     destinationInfo: Opt[MixPubInfo] = Opt.none(MixPubInfo),
     selector: PathSelector = nil,
+    pathLength: int = DefaultPathLength,
 ): Future[Result[Opt[SurbSession], string]] {.
     async: (raises: [CancelledError, LPStreamError])
 .} =
   ## On success returns a handle to the reply credentials registered for this
   ## send (or `Opt.none` when `numSurbs == 0`), so the caller can release them
   ## promptly when its connection closes.
+  if pathLength < MinPathLength or pathLength > MaxPathLength:
+    return err("unsupported path length")
   mix_messages_recvd.inc(labelValues = ["Entry"])
   let envelopeSize =
     if useLegacySurbEnvelope:
@@ -1415,9 +1426,9 @@ proc sendLocal(
       Opt.none(MixPubInfo)
   let request = PathRequest(
     purpose: PathPurpose.Forward,
-    pathLength: DefaultPathLength,
+    pathLength: pathLength,
     constraints: ?mixProto.pathConstraints(
-      PathPurpose.Forward, DefaultPathLength, destination.peerId, fixedExit = fixedExit
+      PathPurpose.Forward, pathLength, destination.peerId, fixedExit = fixedExit
     ),
   )
   let path = mixProto.selectPath(request, selector).valueOr:
@@ -1445,7 +1456,7 @@ proc sendLocal(
   var prepared =
     if useLegacySurbEnvelope:
       mixProto.prepareMsgWithSurbs(
-        incoming, move(msg), numSurbs, destination.peerId, exitPeerId, selector
+        incoming, move(msg), numSurbs, destination.peerId, exitPeerId, selector, pathLength
       ).valueOr:
         return err(fmt"Could not prepend SURBs: {error}")
     else:
@@ -1582,13 +1593,16 @@ proc anonymizeLocalProtocolSend*(
     destination: MixDestination,
     numSurbs: uint8,
     selector: PathSelector = nil,
+    pathLength: int = DefaultPathLength,
 ): Future[Result[Opt[SurbSession], string]] {.
     async: (raises: [CancelledError, LPStreamError])
 .} =
   ## Legacy request/reply send. New message-oriented consumers should use
   ## `send`, supplying and owning their SURBs separately.
+  ## pathLength applies to both the forward packet and its newly created SURBs.
   await mixProto.sendInternal(
-    incoming, move(msg), codec, destination, numSurbs, true, selector = selector
+    incoming, move(msg), codec, destination, numSurbs, true,
+    selector = selector, pathLength = pathLength,
   )
 
 proc send*(
@@ -1597,10 +1611,12 @@ proc send*(
     service: string,
     payload: sink seq[byte],
     selector: PathSelector = nil,
+    pathLength: int = DefaultPathLength,
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   ## Send one opaque payload to a service at a Mix destination. This operation
   ## creates no reply credentials and applies no legacy SURB envelope.
   ## A supplied selector applies to this call, if nil then default is used.
+  ## pathLength counts all mix hops, including the destination exit.
   if service.len == 0:
     return err("Mix service must not be empty")
 
@@ -1609,7 +1625,8 @@ proc send*(
 
   try:
     (await mixProto.sendInternal(
-      nil, move(payload), service, destination, 0, false, selector = selector
+      nil, move(payload), service, destination, 0, false,
+      selector = selector, pathLength = pathLength,
     )).isOkOr:
       return err(error)
   except LPStreamError as exc:
@@ -1623,6 +1640,7 @@ proc send*(
     service: string,
     payload: sink seq[byte],
     selector: PathSelector = nil,
+    pathLength: int = DefaultPathLength,
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   ## Use the supplied address for the final hop. With key rotation enabled,
   ## the supplied Mix public key must match a locally unexpired pool record
@@ -1644,6 +1662,7 @@ proc send*(
         false,
         Opt.some(destination),
         selector,
+        pathLength,
       )
     ).isOkOr:
       return err(error)
