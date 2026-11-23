@@ -235,6 +235,15 @@ proc heldAcrossEpochBoundary(ct: CoverTraffic, claimEpoch: uint64): bool =
   mix_cover_error.inc(labelValues = ["EPOCH_CROSSED"])
   true
 
+const DefaultCoverRateFraction* = 0.7 ## The Logos Mixnet's f.
+
+type CoverConf* = object
+  ## Cover traffic that `MixProtocol` builds and runs while the membership of
+  ## its spam protection is `Ready`. R is the membership's rate limit and P the
+  ## spam protection's epoch.
+  rateFraction*: float = DefaultCoverRateFraction
+    ## f, the share of R that cover and its forwarding use.
+
 type ConstantRateCoverTraffic* = ref object of CoverTraffic
   ## Emits cover packets at a fixed interval derived from
   ## `scaledSlots = max(1, floor(f * R))`, giving `((1 + L) * P) / scaledSlots`

@@ -75,6 +75,14 @@ type
     async: (raises: [CancelledError])
   .}
 
+  CoverState = object ## Membership-driven cover lifecycle.
+    conf: Opt[CoverConf]
+    pending: Opt[CoverTraffic]
+      ## Replaces `coverTraffic` at the next epoch boundary; see `followMembership`.
+    lastEpoch: Opt[uint64] ## The last epoch spam protection announced.
+    stopping: seq[Future[void]]
+      ## Bounded cover stops started from callbacks, awaited by `stop`.
+
   MixProtocol* = ref object of LPProtocol
     mixNodeInfo: MixNodeInfo
     switch*: Switch
@@ -110,6 +118,7 @@ type
     spamProtection: Opt[SpamProtection]
     delayStrategy: DelayStrategy
     coverTraffic*: Opt[CoverTraffic]
+    cover: CoverState
     keyRing: Opt[MixKeyRing]
     ongoingMixMessages: Table[uint64, Future[void]]
       ## In-flight handleMixMessages futures, cancelled on stop. Keyed so
@@ -1778,6 +1787,97 @@ proc sendCoverPacket*(
     return err(error)
   return await mixProto.writeCoverPacket(peerId, multiAddr, proved.packet)
 
+const CoverStopTimeout = 5.seconds
+  ## How long a stop waits for cover traffic. A spam protection that ignores
+  ## cancellation can hold a pending cover proof, and with it the stop.
+
+proc wireCoverTraffic(mixProto: MixProtocol, ct: CoverTraffic) =
+  ct.setCoverPacketBuilder(
+    proc(
+        epoch: uint64
+    ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
+      return await mixProto.buildCoverPacket(epoch)
+  )
+  ct.setCoverProofGenerator(
+    proc(
+        packet: seq[byte], epoch: uint64
+    ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
+      return await mixProto.generateAndAppendCoverProof(packet, Opt.some(epoch))
+  )
+  ct.setCoverPacketSender(
+    proc(
+        peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], _: uint64
+    ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+      return await mixProto.writeCoverPacket(peerId, multiAddr, packet)
+  )
+  ct.setSendDelaySampler(
+    proc(): Delay {.gcsafe, raises: [].} =
+      mixProto.delayStrategy.generateForSender()
+  )
+  if mixProto.spamProtection.isSome:
+    let sp = mixProto.spamProtection.get()
+    ct.setProofTokenValidator(
+      proc(token: seq[byte]): bool {.gcsafe, raises: [].} =
+        sp.isProofTokenValid(token)
+    )
+    ct.setProofTokenReclaimer(
+      proc(token: seq[byte]) {.gcsafe, raises: [].} =
+        sp.reclaimProofToken(token)
+    )
+
+proc stopWithTimeout(ct: CoverTraffic) {.async: (raises: []).} =
+  ## Stops `ct`, waiting at most `CoverStopTimeout`. A stop that outlasts it
+  ## carries on in the background.
+  let stopping = ct.stop()
+  let timer = sleepAsync(CoverStopTimeout)
+  try:
+    discard await race(stopping, timer)
+  except CancelledError:
+    discard
+  if stopping.finished():
+    await timer.cancelAndWait()
+  else:
+    warn "Cover traffic did not stop in time, leaving it to finish",
+      timeout = CoverStopTimeout
+
+proc stopInBackground(mixProto: MixProtocol, ct: CoverTraffic) =
+  mixProto.cover.stopping.keepItIf(not it.finished())
+  let task = ct.stopWithTimeout()
+  if not task.finished():
+    mixProto.cover.stopping.add(task)
+
+proc startInBackground(mixProto: MixProtocol, ct: CoverTraffic) =
+  if not mixProto.started:
+    return
+  proc run() {.async: (raises: []).} =
+    try:
+      await ct.start()
+    except CancelledError:
+      discard
+
+  asyncSpawn run()
+
+proc onSpamEpoch(mixProto: MixProtocol, epoch: uint64) =
+  ## At an epoch boundary, cover traffic waiting in `cover.pending` replaces the
+  ## running one. The first announcement is no boundary: it comes mid-epoch.
+  ## An epoch not after the last one, from a restart or a clock step back, is
+  ## ignored: it would refill slots already used.
+  if mixProto.cover.lastEpoch.isSome() and epoch <= mixProto.cover.lastEpoch.get():
+    return
+  let boundary = mixProto.cover.lastEpoch.isSome()
+  mixProto.cover.lastEpoch = Opt.some(epoch)
+  if boundary and mixProto.cover.pending.isSome():
+    let next = mixProto.cover.pending.get()
+    mixProto.cover.pending = Opt.none(CoverTraffic)
+    if mixProto.coverTraffic.isSome:
+      mixProto.stopInBackground(mixProto.coverTraffic.get())
+    mixProto.coverTraffic = Opt.some(next)
+    next.onEpochChange(epoch)
+    mixProto.startInBackground(next)
+    return
+  if mixProto.coverTraffic.isSome:
+    mixProto.coverTraffic.get().onEpochChange(epoch)
+
 method start*(mixProto: MixProtocol) {.async: (raises: [CancelledError]).} =
   await procCall LPProtocol(mixProto).start()
   if mixProto.keyRing.isSome():
@@ -1793,9 +1893,15 @@ method stop*(mixProto: MixProtocol) {.async: (raises: []).} =
   ## Stop the cover traffic, cancel the hop dials, the pending sends and the
   ## in-flight handleMixMessages futures, retire the hop streams, then stop the
   ## `mix_pool_size` timer and the stores.
-  if mixProto.coverTraffic.isSome:
-    await mixProto.coverTraffic.get().stop()
+  ##
+  ## Callbacks start no cover once `started` is cleared, and any bounded stops
+  ## they began are awaited.
   mixProto.started = false
+  if mixProto.coverTraffic.isSome:
+    await mixProto.coverTraffic.get().stopWithTimeout()
+  while mixProto.cover.stopping.len > 0:
+    let stops = move mixProto.cover.stopping
+    await noCancel allFutures(stops)
 
   # The dials go first. A send that waits on its first dial then ends on its
   # dial failure path, which refunds its slot and its proof.
@@ -1832,6 +1938,65 @@ method stop*(mixProto: MixProtocol) {.async: (raises: []).} =
   await mixProto.surbStore.stop()
   mixProto.surbStore.clear()
 
+func slotsFor(membership: MixMembership): int =
+  ## R: one slot per proof the membership allows, so every slot can be proven.
+  int(min(membership.rateLimit, uint64(int32.high)))
+
+func currentCoverSlots(mixProto: MixProtocol): int =
+  if mixProto.cover.pending.isSome:
+    mixProto.cover.pending.get().slotPool.totalSlots
+  elif mixProto.coverTraffic.isSome:
+    mixProto.coverTraffic.get().slotPool.totalSlots
+  else:
+    0
+
+proc followMembership(mixProto: MixProtocol, membership: MixMembership) =
+  ## Runs cover from `coverConf` while `membership` is `Ready`, with R from it.
+  ##
+  ## Once spam protection has announced an epoch, that epoch may hold proofs no
+  ## slot counted, so new cover starts at the next epoch boundary and the
+  ## running cover keeps its pool until then. Before that, it starts at once.
+  let conf = mixProto.cover.conf.valueOr:
+    return
+  if membership.state != MixMembershipState.Ready:
+    if mixProto.currentCoverSlots() == 0:
+      return
+    mixProto.cover.pending = Opt.none(CoverTraffic)
+    if mixProto.coverTraffic.isSome:
+      let ct = mixProto.coverTraffic.get()
+      mixProto.coverTraffic = Opt.none(CoverTraffic)
+      mixProto.stopInBackground(ct)
+    info "Mix cover traffic off", membership = membership.state
+    return
+
+  let slots = membership.slotsFor()
+  if slots == mixProto.currentCoverSlots():
+    return
+  let ct = ConstantRateCoverTraffic.new(
+    totalSlots = slots,
+    epochDuration = mixProto.spamProtection.get().epochDuration,
+    coverRateFraction = conf.rateFraction,
+    # Spam protection announces the epochs; an own timer would advance them twice.
+    useInternalEpochTimer = false,
+  )
+  mixProto.wireCoverTraffic(ct)
+  let fromNextEpoch = mixProto.cover.lastEpoch.isSome()
+  info "Mix cover traffic on",
+    slotsPerEpoch = slots,
+    fromNextEpoch = fromNextEpoch,
+    emissionInterval = ct.emissionInterval
+  if fromNextEpoch:
+    mixProto.cover.pending = Opt.some(CoverTraffic(ct))
+    return
+  if mixProto.coverTraffic.isSome:
+    mixProto.stopInBackground(mixProto.coverTraffic.get())
+  mixProto.coverTraffic = Opt.some(CoverTraffic(ct))
+  mixProto.startInBackground(ct)
+
+func coverTrafficPending*(mixProto: MixProtocol): bool =
+  ## True while cover traffic waits for the next epoch boundary.
+  mixProto.cover.pending.isSome()
+
 proc init*(
     mixProto: MixProtocol,
     mixNodeInfo: MixNodeInfo,
@@ -1844,8 +2009,13 @@ proc init*(
     hopBackoff: Duration = DefaultHopBackoff,
     hopAddressPolicy: PeerAddressPolicy = defaultAddressPolicy,
     keyRing: Opt[MixKeyRing] = Opt.none(MixKeyRing),
+    coverConf: Opt[CoverConf] = Opt.none(CoverConf),
 ) {.raises: [].} =
   ## Initialize a MixProtocol instance.
+  ##
+  ## `coverTraffic` runs as given, whatever the membership. With `coverConf`
+  ## instead, the node builds cover itself and runs it only while the
+  ## membership of `spamProtection` is `Ready`, with R from that membership.
   ##
   ## A nil `surbStore` gets a default one, which with a `keyRing` purges every
   ## tenth of the SURB lifetime; a supplied store keeps its own purge interval.
@@ -1938,48 +2108,32 @@ proc init*(
     else:
       DelayStrategy(ExponentialDelayStrategy.new(rng = switch.rng))
 
-  mixProto.coverTraffic = coverTraffic
+  doAssert coverTraffic.isNone() or coverConf.isNone(),
+    "Pass either coverTraffic or coverConf"
   if coverTraffic.isSome:
     let ct = coverTraffic.get()
-    ct.setCoverPacketBuilder(
-      proc(
-          epoch: uint64
-      ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-        return await mixProto.buildCoverPacket(epoch)
+    mixProto.wireCoverTraffic(ct)
+    mixProto.coverTraffic = Opt.some(ct)
+  if coverConf.isSome:
+    let conf = coverConf.get()
+    doAssert spamProtection.isSome(),
+      "coverConf needs spam protection; without it, pass coverTraffic"
+    doAssert spamProtection.get().epochDuration > ZeroDuration,
+      "coverConf needs spam protection with a positive epochDuration"
+    doAssert conf.rateFraction > 0.0 and conf.rateFraction <= 1.0,
+      "CoverConf.rateFraction must be in (0, 1]"
+  mixProto.cover.conf = coverConf
+  if spamProtection.isSome:
+    let sp = spamProtection.get()
+    sp.registerOnEpochChange(
+      proc(epoch: uint64) {.gcsafe, raises: [].} =
+        mixProto.onSpamEpoch(epoch)
     )
-    ct.setCoverProofGenerator(
-      proc(
-          packet: seq[byte], epoch: uint64
-      ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-        return await mixProto.generateAndAppendCoverProof(packet, Opt.some(epoch))
+    sp.registerOnMembershipChange(
+      proc(membership: MixMembership) {.gcsafe, raises: [].} =
+        mixProto.followMembership(membership)
     )
-    ct.setCoverPacketSender(
-      proc(
-          peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], _: uint64
-      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-        return await mixProto.writeCoverPacket(peerId, multiAddr, packet)
-    )
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        mixProto.delayStrategy.generateForSender()
-    )
-    # Note: useInternalEpochTimer must be set to false when SpamProtection is
-    # present, as SpamProtection provides epoch change notifications via
-    # notifyEpochChange. Having both active would cause double epoch advances.
-    if spamProtection.isSome:
-      let sp = spamProtection.get()
-      sp.registerOnEpochChange(
-        proc(epoch: uint64) {.gcsafe, raises: [].} =
-          ct.onEpochChange(epoch)
-      )
-      ct.setProofTokenValidator(
-        proc(token: seq[byte]): bool {.gcsafe, raises: [].} =
-          sp.isProofTokenValid(token)
-      )
-      ct.setProofTokenReclaimer(
-        proc(token: seq[byte]) {.gcsafe, raises: [].} =
-          sp.reclaimProofToken(token)
-      )
+    mixProto.followMembership(sp.membership())
 
   let onReplyDialer = proc(
       surb: SURB, message: seq[byte]
@@ -2016,6 +2170,7 @@ proc new*(
     hopBackoff: Duration = DefaultHopBackoff,
     hopAddressPolicy: PeerAddressPolicy = defaultAddressPolicy,
     keyRing: Opt[MixKeyRing] = Opt.none(MixKeyRing),
+    coverConf: Opt[CoverConf] = Opt.none(CoverConf),
 ): T {.raises: [].} =
   ## Create a new MixProtocol instance.
   ##
@@ -2028,6 +2183,6 @@ proc new*(
   let mixProto = new(T)
   mixProto.init(
     mixNodeInfo, switch, tagManager, spamProtection, delayStrategy, coverTraffic,
-    surbStore, hopBackoff, hopAddressPolicy, keyRing,
+    surbStore, hopBackoff, hopAddressPolicy, keyRing, coverConf,
   )
   mixProto
