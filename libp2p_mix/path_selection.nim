@@ -129,8 +129,8 @@ proc drawPoolNode*(
     candidateIds: var seq[PeerId],
     reservedIds: var HashSet[PeerId],
     excludedAtPosition: HashSet[PeerId] = default(HashSet[PeerId]),
-): Opt[MixPubInfo] =
-  ## Try IDs in random order until one can be reserved, or return none.
+): Result[MixPubInfo, string] =
+  ## Try IDs in random order until one can be reserved or the candidates run out.
   ## Restore IDs excluded only at this position so later hops can use them.
   ## The candidate count must fit the 32-bit range supported by rng.rand.
   var skipped: seq[PeerId]
@@ -148,8 +148,8 @@ proc drawPoolNode*(
     let hop = pool.getHop(peerId).valueOr:
       continue
     reservedIds.incl(peerId)
-    return Opt.some(hop.info)
-  Opt.none(MixPubInfo)
+    return ok(hop.info)
+  err("not enough usable mix nodes")
 
 method samplePath*(
     selector: RandomPathSelector, request: PathRequest
@@ -164,13 +164,12 @@ method samplePath*(
   var candidateIds = selector.nodePool.peerIds()
   for position in 0 ..< path.len:
     if not request.constraints.fixedHops.hasKey(position):
-      path[position] = selector.nodePool.drawPoolNode(
+      path[position] = ?selector.nodePool.drawPoolNode(
         selector.rng,
         candidateIds,
         reservedIds,
         request.constraints.excludedNodeIds.getOrDefault(position),
-      ).valueOr:
-        return err("not enough usable mix nodes")
+      )
   ok(path)
 
 proc selectPath*(
