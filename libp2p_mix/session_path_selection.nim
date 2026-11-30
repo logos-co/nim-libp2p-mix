@@ -7,7 +7,7 @@ import std/[sets, tables, algorithm]
 import results
 import libp2p/peerid
 import libp2p/crypto/rng
-import ./[path_selection, mix_node, serialization, pool]
+import ./[path_selection, serialization, pool]
 
 type SessionSelectorParams* = object
   ## All fields are required; these parameters are copied at construction.
@@ -59,20 +59,24 @@ proc init(
   ok(state)
 
 proc sampleSessionState(
-    candidates: openArray[MixPubInfo], rng: Rng, hopCount, candidatesPerHop: int
+    pool: MixNodePool, rng: Rng, hopCount, candidatesPerHop: int
 ): Result[SessionPathState, string] =
-  ## Inputs are validated by the constructor; resolved identities are distinct.
-  # Check capacity before multiplication to avoid integer overflow.
-  if candidatesPerHop > candidates.len div hopCount:
-    return err("not enough usable mix nodes for session candidate sets")
-  let sampled = ?pickRandomNodes(rng, candidates, hopCount * candidatesPerHop)
-  var sets: seq[seq[PeerId]]
-  for position in 0 ..< hopCount:
+  ## Share one draw without replacement across all sets so they are disjoint.
+  const shortage = "not enough usable mix nodes for session candidate sets"
+  var remaining = pool.peerIds()
+  if candidatesPerHop > remaining.len div hopCount:
+    return err(shortage)
+  var
+    state: SessionPathState
+    reservedIds: HashSet[PeerId]
+  for _ in 0 ..< hopCount:
     var ids: seq[PeerId]
-    for offset in 0 ..< candidatesPerHop:
-      ids.add(sampled[position * candidatesPerHop + offset].peerId)
-    sets.add(ids)
-  SessionPathState.init(sets)
+    for _ in 0 ..< candidatesPerHop:
+      let node = pool.drawPoolNode(rng, remaining, reservedIds).valueOr:
+        return err(shortage)
+      ids.add(node.peerId)
+    state.candidateSets.add(ids)
+  ok(state)
 
 type SessionPathSelector* = ref object of PathSelector
   state: SessionPathState
@@ -105,10 +109,8 @@ proc new*(
     return err("unsupported session hop count")
   if params.candidatesPerHop < 1:
     return err("session candidate count must be positive")
-  let candidates =
-    resolveCandidates(nodePool, nodePool.peerIds(), default(HashSet[PeerId]))
   let state =
-    ?sampleSessionState(candidates, rng, params.hopCount, params.candidatesPerHop)
+    ?sampleSessionState(nodePool, rng, params.hopCount, params.candidatesPerHop)
   ok(T(nodePool: nodePool, rng: rng, state: state, length: params.pathLength))
 
 proc new*(
@@ -137,7 +139,7 @@ method samplePath*(
   if selector.state.candidateSets.len == 0:
     return err("empty session path state")
 
-  var (path, excludedIds) = prepareFixedHops(request, selector.pathLength)
+  var (path, reservedIds) = prepareFixedHops(request, selector.pathLength)
   var positions: seq[int]
   for position in 0 ..< path.len:
     if not request.constraints.fixedHops.hasKey(position):
@@ -149,26 +151,27 @@ method samplePath*(
     positions.reverse()
 
   for index, ids in selector.state.candidateSets:
-    let candidates = resolveCandidates(
-      selector.nodePool,
-      ids,
-      request.constraints.excludedAt(positions[index], excludedIds),
-    )
-    if candidates.len == 0:
+    let position = positions[index]
+    # The draw consumes IDs. Keep the retained set intact for later packets.
+    var remaining = ids
+    path[position] = selector.nodePool.drawPoolNode(
+      selector.rng,
+      remaining,
+      reservedIds,
+      request.constraints.excludedNodeIds.getOrDefault(position),
+    ).valueOr:
       return err("no usable candidates in session set for this request")
-    let node = (?pickRandomNodes(selector.rng, candidates, 1))[0]
-    path[positions[index]] = node
-    excludedIds.incl(node.peerId)
 
-  let candidateIds = selector.nodePool.peerIds()
+  if sessionHops == positions.len:
+    return ok(path)
+  var candidateIds = selector.nodePool.peerIds()
   for index in sessionHops ..< positions.len:
     let position = positions[index]
-    let candidates = resolveCandidates(
-      selector.nodePool,
+    path[position] = selector.nodePool.drawPoolNode(
+      selector.rng,
       candidateIds,
-      request.constraints.excludedAt(position, excludedIds),
-    )
-    let node = (?pickRandomNodes(selector.rng, candidates, 1))[0]
-    path[position] = node
-    excludedIds.incl(node.peerId)
+      reservedIds,
+      request.constraints.excludedNodeIds.getOrDefault(position),
+    ).valueOr:
+      return err("not enough usable mix nodes")
   ok(path)
