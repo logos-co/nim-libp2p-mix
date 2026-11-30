@@ -252,6 +252,72 @@ suite "Path selector boundary":
     check selector.selectPath(request).error == selector.failure
 
 suite "Random selector constraint handling":
+  test "a draw reserves only its successful choice across overlapping candidate lists":
+    let pool = MixNodePool.new(PeerStore.new())
+    let nodes = MixNodeInfo.generateRandomMany(4, rng()).mapIt(it.toMixPubInfo())
+    pool.add(nodes[0 .. 2]) # The fourth ID has no usable record.
+    let allIds = nodes.mapIt(it.peerId)
+    var reserved = [nodes[0].peerId].toHashSet
+    let excludedHere = [nodes[2].peerId].toHashSet
+
+    var first = allIds
+    check pool.drawPoolNode(rng(), first, reserved, excludedHere).get() == nodes[1]
+    check reserved == [nodes[0].peerId, nodes[1].peerId].toHashSet
+
+    var second = allIds
+    check pool.drawPoolNode(rng(), second, reserved).get() == nodes[2]
+    var last = allIds
+    check pool.drawPoolNode(rng(), last, reserved).isNone
+    check reserved == nodes[0 .. 2].mapIt(it.peerId).toHashSet
+
+  test "SURB selection resolves only the drawn pool hops":
+    var addressChecks = 0
+    let countAddress = proc(address: MultiAddress): bool {.gcsafe, raises: [].} =
+      inc addressChecks
+      true
+    let nodes = MixNodeInfo.generateRandomMany(34, rng())
+    let mix = MixProtocol.new(
+      nodes[0],
+      createSwitch(nodes[0].multiAddr, Opt.some(nodes[0].libp2pPrivKey)),
+      tagManager = TagManager.new(autoStart = false),
+      surbStore = SurbStore.new(autoStart = false),
+      hopAddressPolicy = countAddress,
+    )
+    for node in nodes[1 .. ^1]:
+      mix.nodePool.add(node.toMixPubInfo())
+    let destination = MixDestination.exitNode(nodes[^1].peerId)
+    var selectors = @[mix.defaultPathSelector]
+    for profile in [SessionProfile.Lite, SessionProfile.Standard]:
+      let params = profile.params()
+      addressChecks = 0
+      selectors.add(SessionPathSelector.new(mix.nodePool, rng(), params).get())
+      check addressChecks == params.hopCount * params.candidatesPerHop
+    for selector in selectors:
+      addressChecks = 0
+      for attempt in 1 .. 5:
+        require mix.createSurb(destination, selector).isOk
+        # Each packet resolves two relays, then validates them again.
+        check addressChecks == attempt * 4
+
+  test "a pool shortage checks each candidate once and preserves the pool for retry":
+    let nodes = MixNodeInfo.generateRandomMany(8, rng()).mapIt(it.toMixPubInfo())
+    var
+      addressChecks = 0
+      allowAll = false
+    let policy = proc(address: MultiAddress): bool {.gcsafe, raises: [].} =
+      inc addressChecks
+      allowAll or address == nodes[0].multiAddr
+    let pool = MixNodePool.new(PeerStore.new(), policy)
+    pool.add(nodes)
+    let selector = RandomPathSelector.new(pool, rng())
+    let request = PathRequest(purpose: PathPurpose.Forward)
+    check selector.selectPath(request).error == "not enough usable mix nodes"
+    check addressChecks == nodes.len
+    allowAll = true
+    addressChecks = 0
+    check selector.selectPath(request).isOk
+    check addressChecks == 2 * DefaultPathLength
+
   test "random and session selectors apply first-position exclusions without losing candidates":
     let pool = MixNodePool.new(PeerStore.new())
     let nodes = MixNodeInfo.generateRandomMany(3, rng()).mapIt(it.toMixPubInfo())

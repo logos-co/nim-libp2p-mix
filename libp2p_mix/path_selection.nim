@@ -66,12 +66,6 @@ proc excludeNodes*(
     if not constraints.fixedHops.hasKey(position):
       constraints.excludeNodesAt(position, ids)
 
-proc excludedAt*(
-    constraints: PathConstraints, position: int, reservedIds: HashSet[PeerId]
-): HashSet[PeerId] =
-  ## Combine position constraints with fixed and already selected identities.
-  reservedIds + constraints.excludedNodeIds.getOrDefault(position)
-
 proc hasRoutingInfo(info: MixPubInfo): bool =
   info.mixPubKey != default(FieldElement) and
     multiAddrToBytes(info.peerId, info.multiAddr).isOk
@@ -129,34 +123,33 @@ proc prepareFixedHops*(
     result.path[position] = info
     result.excludedIds.incl(info.peerId)
 
-proc resolveCandidates*(
-    pool: MixNodePool, candidateIds: openArray[PeerId], excludedIds: HashSet[PeerId]
-): seq[MixPubInfo] =
-  ## The strategy supplies distinct identities: the whole pool for random
-  ## selection, or a stored candidate set for a session strategy.
-  ## Resolve current routing information without changing pool membership.
-  for peerId in candidateIds:
-    if peerId in excludedIds:
+proc drawPoolNode*(
+    pool: MixNodePool,
+    rng: Rng,
+    candidateIds: var seq[PeerId],
+    reservedIds: var HashSet[PeerId],
+    excludedAtPosition: HashSet[PeerId] = default(HashSet[PeerId]),
+): Opt[MixPubInfo] =
+  ## Try IDs in random order until one can be reserved, or return none.
+  ## Restore IDs excluded only at this position so later hops can use them.
+  ## The candidate count must fit the 32-bit range supported by rng.rand.
+  var skipped: seq[PeerId]
+  defer:
+    candidateIds.add(skipped)
+  while candidateIds.len > 0:
+    let index = rng.rand(0, candidateIds.high)
+    let peerId = candidateIds[index]
+    candidateIds.del(index)
+    if peerId in reservedIds:
       continue
-    let info = pool.get(peerId).valueOr:
+    if peerId in excludedAtPosition:
+      skipped.add(peerId)
       continue
-    if hasRoutingInfo(info):
-      result.add(info)
-
-proc pickRandomNodes*(
-    rng: Rng, candidates: openArray[MixPubInfo], count: int
-): Result[MixPath, string] =
-  ## Pick exactly count nodes without replacement from filtered, distinct candidates.
-  ## The caller supplies a non-nil RNG and a non-negative count.
-  if count == 0:
-    return ok(newSeq[MixPubInfo]())
-  if candidates.len < count:
-    return err("not enough usable mix nodes")
-  if uint64(candidates.len) > uint64(high(uint32)):
-    return err("candidate pool too large")
-  let sampled = rng.pick(candidates, count).valueOr:
-    return err("not enough usable mix nodes")
-  ok(sampled)
+    let hop = pool.getHop(peerId).valueOr:
+      continue
+    reservedIds.incl(peerId)
+    return Opt.some(hop.info)
+  Opt.none(MixPubInfo)
 
 method samplePath*(
     selector: RandomPathSelector, request: PathRequest
@@ -165,18 +158,19 @@ method samplePath*(
     return err("missing CSPRNG")
 
   let pathLength = selector.pathLength
-  var (path, excludedIds) = prepareFixedHops(request, pathLength)
-  let candidateIds = selector.nodePool.peerIds()
+  var (path, reservedIds) = prepareFixedHops(request, pathLength)
+  if request.constraints.fixedHops.len == path.len:
+    return ok(path)
+  var candidateIds = selector.nodePool.peerIds()
   for position in 0 ..< path.len:
     if not request.constraints.fixedHops.hasKey(position):
-      let candidates = resolveCandidates(
-        selector.nodePool,
+      path[position] = selector.nodePool.drawPoolNode(
+        selector.rng,
         candidateIds,
-        request.constraints.excludedAt(position, excludedIds),
-      )
-      let node = (?pickRandomNodes(selector.rng, candidates, 1))[0]
-      path[position] = node
-      excludedIds.incl(node.peerId)
+        reservedIds,
+        request.constraints.excludedNodeIds.getOrDefault(position),
+      ).valueOr:
+        return err("not enough usable mix nodes")
   ok(path)
 
 proc selectPath*(
@@ -203,8 +197,6 @@ proc selectPath*(
       if info.peerId in request.constraints.excludedNodeIds.getOrDefault(position):
         return err("selector returned an excluded node")
       let current = selector.nodePool.get(info.peerId).valueOr:
-        return err("selector returned a node without usable pool information")
-      if not hasRoutingInfo(current):
         return err("selector returned a node without usable pool information")
       if current != info:
         return err("selector returned stale or altered node information")
