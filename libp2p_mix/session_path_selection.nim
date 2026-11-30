@@ -62,18 +62,17 @@ proc sampleSessionState(
     pool: MixNodePool, rng: Rng, hopCount, candidatesPerHop: int
 ): Result[SessionPathState, string] =
   ## Share one draw without replacement across all sets so they are disjoint.
-  const shortage = "not enough usable mix nodes for session candidate sets"
   var remaining = pool.peerIds()
   if candidatesPerHop > remaining.len div hopCount:
-    return err(shortage)
+    return err("not enough usable mix nodes for session candidate sets")
   var
     state: SessionPathState
     reservedIds: HashSet[PeerId]
-  for _ in 0 ..< hopCount:
+  for index in 0 ..< hopCount:
     var ids: seq[PeerId]
     for _ in 0 ..< candidatesPerHop:
       let node = pool.drawPoolNode(rng, remaining, reservedIds).valueOr:
-        return err(shortage)
+        return err(error & " while filling session candidate set " & $index)
       ids.add(node.peerId)
     state.candidateSets.add(ids)
   ok(state)
@@ -160,18 +159,19 @@ method samplePath*(
       reservedIds,
       request.constraints.excludedNodeIds.getOrDefault(position),
     ).valueOr:
-      return err("no usable candidates in session set for this request")
+      return err(
+        error & " in session candidate set " & $index & " at path position " & $position
+      )
 
   if sessionHops == positions.len:
     return ok(path)
   var candidateIds = selector.nodePool.peerIds()
   for index in sessionHops ..< positions.len:
     let position = positions[index]
-    path[position] = selector.nodePool.drawPoolNode(
+    path[position] = ?selector.nodePool.drawPoolNode(
       selector.rng,
       candidateIds,
       reservedIds,
       request.constraints.excludedNodeIds.getOrDefault(position),
-    ).valueOr:
-      return err("not enough usable mix nodes")
+    )
   ok(path)

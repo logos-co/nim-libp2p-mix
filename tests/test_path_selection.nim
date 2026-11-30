@@ -267,7 +267,7 @@ suite "Random selector constraint handling":
     var second = allIds
     check pool.drawPoolNode(rng(), second, reserved).get() == nodes[2]
     var last = allIds
-    check pool.drawPoolNode(rng(), last, reserved).isNone
+    check pool.drawPoolNode(rng(), last, reserved).error == "not enough usable mix nodes"
     check reserved == nodes[0 .. 2].mapIt(it.peerId).toHashSet
 
   test "SURB selection resolves only the drawn pool hops":
@@ -412,7 +412,7 @@ suite "Session selector construction":
       DefaultPathLength, [nodes[1].peerId, nodes[2].peerId]
     )
     check selector.selectPath(request).error ==
-      "no usable candidates in session set for this request"
+      "not enough usable mix nodes in session candidate set 0 at path position 0"
     var updated = nodes[3]
     updated.mixPubKey[0] = updated.mixPubKey[0] xor 1.byte
     pool.add(updated)
@@ -452,11 +452,11 @@ suite "Session selector construction":
       pool,
       rng(),
       SessionSelectorParams(pathLength: 3, hopCount: 2, candidatesPerHop: 2),
-    ).error == "not enough usable mix nodes for session candidate sets"
+    ).error == "not enough usable mix nodes while filling session candidate set 1"
     pool.add(nodes[3])
     request.constraints.excludedNodeIds[0] = originalIds
     check selector.selectPath(request).error ==
-      "no usable candidates in session set for this request"
+      "not enough usable mix nodes in session candidate set 0 at path position 0"
 
   test "parameter construction validates inputs and creates disjoint session positions":
     let valid = SessionSelectorParams(pathLength: 4, hopCount: 3, candidatesPerHop: 2)
@@ -579,7 +579,7 @@ suite "Session path selection":
     check selector.selectPath(request).get()[0] == updated
     require pool.remove(nodes[2].peerId)
     check selector.selectPath(request).error ==
-      "no usable candidates in session set for this request"
+      "not enough usable mix nodes in session candidate set 0 at path position 0"
     pool.add(updated)
     check selector.selectPath(request).get() == @[updated, nodes[1], nodes[^1]]
     check pool.len == nodes.len - 1
@@ -588,7 +588,7 @@ suite "Session path selection":
       DefaultPathLength, [nodes[0].peerId, nodes[2].peerId]
     )
     check selector.selectPath(request).error ==
-      "no usable candidates in session set for this request"
+      "not enough usable mix nodes in session candidate set 0 at path position 0"
     request.constraints.excludedNodeIds.clear()
     check selector.selectPath(request).get() == @[updated, nodes[1], nodes[^1]]
 
@@ -1082,9 +1082,9 @@ suite "Session selector round trips":
     await roundTrip(second, @[2.byte])
     require sender.nodePool.remove(relays[0].peerId)
     check (await sender.send(destinationInfo, service, @[3.byte], selector = first)).error ==
-      "no usable candidates in session set for this request"
+      "not enough usable mix nodes in session candidate set 0 at path position 0"
     check sender.createSurb(target, selector = first).error ==
-      "no usable candidates in session set for this request"
+      "not enough usable mix nodes in session candidate set 0 at path position 1"
     await roundTrip(second, @[4.byte])
     sender.nodePool.add(relays[0])
     await roundTrip(first, @[5.byte])
