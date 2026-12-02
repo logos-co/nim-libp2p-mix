@@ -7,6 +7,7 @@ import random, results
 import chronos
 import libp2p/crypto/crypto
 import libp2p_mix/[curve25519, key_rotation, serialization, sphinx, tag_manager, delay]
+from libp2p_mix/crypto import aes_ctr, kdf
 import ./tools/[unittest, crypto]
 
 # Helper function to pad/truncate message
@@ -45,6 +46,20 @@ proc createDummyData(): (
 template randomI(): SURBIdentifier =
   rng().generate(SURBIdentifier)
 
+proc exitPadding(packet: SphinxPacket, key: FieldElement): seq[byte] =
+  let (header, _) = packet.get()
+  let (alpha, beta, _) = header.get()
+  let secret = fieldElementToBytes(
+    multiplyPointWithSecret(bytesToAlphaFieldElement(alpha).get(), key)
+  )
+  proc headerKey(label: string): seq[byte] =
+    kdf(@(label.toOpenArrayByte(0, label.high)) & secret)
+
+  let decoded = aes_ctr(headerKey("aes_key"), headerKey("iv"), beta)
+  let start = AddrSize + DelaySize + SurbIdLen
+  let fillerStart = BetaSize - (PathLength - 1) * (t + 1) * k
+  decoded[start ..< fillerStart]
+
 # Unit tests for sphinx.nim
 suite "Sphinx Tests":
   var tm: TagManager
@@ -54,6 +69,33 @@ suite "Sphinx Tests":
 
   teardown:
     clearTags(tm)
+
+  test "forward and SURB exits use a zero prefix and fresh random padding":
+    let (message, privateKeys, publicKeys, delays, hops, dest) = createDummyData()
+    for isReply in [false, true]:
+      var previous: seq[byte]
+      for sample in 0 .. 1:
+        var packet =
+          if isReply:
+            let built = createSURB(publicKeys, delays, hops, randomI(), rng())
+              .expectMove("create SURB")
+            useSURB(built.surb, message)
+          else:
+            wrapInSphinxPacket(message, publicKeys, delays, hops, dest).get()
+        for i in 0 ..< PathLength - 1:
+          let step = processSphinxPacket(packet, privateKeys[i], tm).get()
+          require step.status == Intermediate
+          packet = SphinxPacket.deserialize(step.serializedSphinxPacket).get()
+
+        let padding = exitPadding(packet, privateKeys[^1])
+        check padding[0 ..< k] == newSeq[byte](k)
+        let unused = padding[k .. ^1]
+        check unused != newSeq[byte](unused.len)
+        if sample > 0:
+          check unused != previous
+        previous = unused
+        let terminal = processSphinxPacket(packet, privateKeys[^1], tm).get()
+        check terminal.status == (if isReply: Reply else: Exit)
 
   test "sphinx wrap and process":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
