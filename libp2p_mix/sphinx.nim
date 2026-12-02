@@ -6,6 +6,7 @@ import stew/ctops
 import nimcrypto/utils # burnMem
 import ./[crypto, curve25519, delay, key_rotation, lioness, serialization, tag_manager]
 import libp2p/crypto/crypto
+from libp2p/crypto/curve25519 import random
 
 const PathLength* = 3 # Path length (L)
 const PaddingLength = (((t + 1) * (r - PathLength)) + 1) * k
@@ -26,7 +27,7 @@ type ProcessingStatus* = enum
   InvalidMAC
 
 proc computeAlpha(
-    publicKeys: openArray[FieldElement]
+    publicKeys: openArray[FieldElement], rng: Rng
 ): Result[(seq[byte], seq[seq[byte]]), string] =
   ## Compute alpha, an ephemeral public value. Each mix node uses its private key and 
   ## alpha to derive a shared session key for that hop. 
@@ -50,8 +51,7 @@ proc computeAlpha(
     for hopSecret in s.mitems:
       burnMem(hopSecret)
 
-  var x = generateRandomFieldElement().valueOr:
-    return err("Generate field element error: " & error)
+  var x = FieldElement.random(rng)
 
   blinders.add(x)
   burnMem(x)
@@ -139,6 +139,7 @@ proc computeBetaGamma(
     delay: openArray[Delay],
     destHop: Hop,
     id: SURBIdentifier,
+    rng: Rng,
 ): Result[tuple[beta: seq[byte], gamma: seq[byte]], string] =
   ## Calculates the following elements:
   ## - Beta: The nested encrypted routing information. It encodes the next hop address, the forwarding delay, integrity check Gamma for the next hop, and the Beta for subsequent hops.
@@ -167,7 +168,10 @@ proc computeBetaGamma(
     if i == sLen - 1:
       let destBytes = destHop.serialize()
       let delayBytes = delay[i].toBytes()
-      let destPadding = destBytes & delayBytes & @id & newSeq[byte](PaddingLength)
+      # Only the first k zero bytes identify the final hop.
+      var padding = newSeq[byte](PaddingLength)
+      rng.generate(padding.toOpenArray(k, padding.high))
+      let destPadding = destBytes & delayBytes & @id & padding
 
       let aes = aes_ctr(beta_aes_key, beta_iv, destPadding)
 
@@ -251,7 +255,7 @@ proc createSURB*(
     return err("id should be initialized")
 
   # Compute alpha and shared secrets
-  var (alpha_0, s) = computeAlpha(publicKeys).valueOr:
+  var (alpha_0, s) = computeAlpha(publicKeys, rng).valueOr:
     return err("Error in alpha generation: " & error)
   # The secrets move into the reply credential, or are wiped on failure.
   defer:
@@ -259,7 +263,7 @@ proc createSURB*(
       burnMem(hopSecret)
 
   # Compute beta and gamma
-  let (beta_0, gamma_0) = computeBetaGamma(s, hops, delay, Hop(), id).valueOr:
+  let (beta_0, gamma_0) = computeBetaGamma(s, hops, delay, Hop(), id, rng).valueOr:
     return err("Error in beta and gamma generation: " & error)
 
   # Generate key
@@ -337,8 +341,11 @@ proc wrapInSphinxPacket*(
     hop: openArray[Hop],
     destHop: Hop,
 ): Result[SphinxPacket, string] =
+  let rng = newRng()
+  if rng.isNil:
+    return err("Failed to create Rng with system randomness")
   # Compute alpha and shared secrets
-  var (alpha_0, s) = computeAlpha(publicKeys).valueOr:
+  var (alpha_0, s) = computeAlpha(publicKeys, rng).valueOr:
     return err("Error in alpha generation: " & error)
   defer:
     for hopSecret in s.mitems:
@@ -346,7 +353,7 @@ proc wrapInSphinxPacket*(
 
   # Compute beta and gamma
   let (beta_0, gamma_0) = computeBetaGamma(
-    s, hop, delay, destHop, default(SURBIdentifier)
+    s, hop, delay, destHop, default(SURBIdentifier), rng
   ).valueOr:
     return err("Error in beta and gamma generation: " & error)
 
@@ -458,8 +465,7 @@ proc peelLayer(
   let zeroPadding = newSeq[byte]((t + 1) * k)
   let B = aes_ctr(beta_aes_key, beta_iv, beta & zeroPadding)
 
-  # Check if B has the required prefix for the original message
-  if B.isZeros((t + 1) * k, ((t + 1) * k) + PaddingLength - 1):
+  if B.isZeros((t + 1) * k, (t + 2) * k - 1):
     let hop = Hop.deserialize(B[0 .. AddrSize - 1]).valueOr:
       return err(error)
 
