@@ -296,8 +296,8 @@ suite "Random selector constraint handling":
       addressChecks = 0
       for attempt in 1 .. 5:
         require mix.createSurb(destination, selector).isOk
-        # Each packet resolves two relays, then validates them again.
-        check addressChecks == attempt * 4
+        # Each packet resolves its relays, then validates them again.
+        check addressChecks == attempt * 2 * (selector.pathLength - 1)
 
   test "a pool shortage checks each candidate once and preserves the pool for retry":
     let nodes = MixNodeInfo.generateRandomMany(8, rng()).mapIt(it.toMixPubInfo())
@@ -475,7 +475,8 @@ suite "Session selector construction":
       params.pathLength = length
       check SessionPathSelector.new(pool, rng(), params).error ==
         "unsupported path length"
-    for count in [-1, 0, valid.pathLength + 1]:
+    # One position is left for the endpoint that send and createSurb fix.
+    for count in [-1, 0, valid.pathLength, valid.pathLength + 1]:
       var params = valid
       params.hopCount = count
       check SessionPathSelector.new(pool, rng(), params).error ==
@@ -494,9 +495,9 @@ suite "Session profiles":
   test "presets construct selectors for forward and SURB paths with sufficient candidates":
     let nodes = MixNodeInfo.generateRandomMany(11, rng()).mapIt(it.toMixPubInfo())
     for (profile, length, hops, size) in [
-      (SessionProfile.Lite, 3, 1, 5),
-      (SessionProfile.Standard, 3, 2, 5),
-      (SessionProfile.Strict, 4, 3, 3),
+      (SessionProfile.Lite, 4, 1, 5),
+      (SessionProfile.Standard, 4, 2, 5),
+      (SessionProfile.Strict, 5, 3, 3),
     ]:
       let params = profile.params()
       check (params.pathLength, params.hopCount, params.candidatesPerHop) ==
@@ -621,7 +622,8 @@ suite "Session hop descriptions":
       (@[explicitHop(newSeq[PeerId]())], "session candidate sets must not be empty"),
       (@[sampledHop(0)], "session candidate count must be positive"),
       (
-        @[explicitHop(@[a]), randomHop(), randomHop(), randomHop()],
+        # Three hops leave no position for the endpoint of a three-hop path.
+        @[explicitHop(@[a]), randomHop(), randomHop()],
         "unsupported session hop count",
       ),
     ]
