@@ -299,6 +299,43 @@ suite "Random selector constraint handling":
         # Each packet resolves its relays, then validates them again.
         check addressChecks == attempt * 2 * (selector.pathLength - 1)
 
+  test "a random selector can draw every sampled hop from a supplied list only":
+    let pool = MixNodePool.new(PeerStore.new())
+    let nodes = MixNodeInfo.generateRandomMany(9, rng()).mapIt(it.toMixPubInfo())
+    # The last node has no pool record; it is skipped when listed.
+    pool.add(nodes[0 ..< nodes.high])
+    let ids = nodes.mapIt(it.peerId)
+    # Repeats add no weight.
+    let allowed = ids[0 .. 3] & @[ids[0], ids[^1]]
+    for length in MinPathLength .. MaxPathLength:
+      let selector = RandomPathSelector.new(pool, rng(), length, sampleFrom = allowed)
+      check selector.pathLength == length
+      var request = PathRequest(purpose: PathPurpose.Forward)
+      # The fixed endpoint may be outside the list.
+      request.constraints.fixedHops[length - 1] = nodes[7]
+      for _ in 0 ..< 20:
+        let path = selector.selectPath(request).get()
+        check path[^1] == nodes[7]
+        for position in 0 ..< length - 1:
+          check path[position].peerId in ids[0 .. 3]
+    # Four usable identities cannot fill five sampled hops.
+    let request = PathRequest(purpose: PathPurpose.Forward)
+    let tooLong =
+      RandomPathSelector.new(pool, rng(), MaxPathLength, sampleFrom = allowed)
+    check tooLong.selectPath(request).error == "not enough usable mix nodes"
+    # Position exclusions still apply, and excluded nodes stay usable later.
+    let selector = RandomPathSelector.new(pool, rng(), sampleFrom = ids[0 .. 2])
+    var restricted = PathRequest(purpose: PathPurpose.Forward)
+    restricted.constraints.excludeNodesAt(0, [ids[0], ids[1]])
+    for _ in 0 ..< 10:
+      let path = selector.selectPath(restricted).get()
+      check path[0] == nodes[2]
+      check path.mapIt(it.peerId).toHashSet == ids[0 .. 2].toHashSet
+    let empty = RandomPathSelector.new(pool, rng(), sampleFrom = newSeq[PeerId]())
+    check empty.selectPath(request).error == "not enough usable mix nodes"
+    # Without a list the whole pool is used.
+    check RandomPathSelector.new(pool, rng(), MaxPathLength).selectPath(request).isOk
+
   test "a pool shortage checks each candidate once and preserves the pool for retry":
     let nodes = MixNodeInfo.generateRandomMany(8, rng()).mapIt(it.toMixPubInfo())
     var

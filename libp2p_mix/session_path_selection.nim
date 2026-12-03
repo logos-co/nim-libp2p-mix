@@ -90,13 +90,6 @@ type
     ## session exclusions. Caller-fixed hops are separate.
     hops: seq[SessionHopState]
 
-func distinctIds(ids: openArray[PeerId]): seq[PeerId] =
-  ## Keep the first occurrence of each identity so repeats add no weight.
-  var seen: HashSet[PeerId]
-  for peerId in ids:
-    if not seen.containsOrIncl(peerId):
-      result.add(peerId)
-
 proc sampleSet(
     pool: MixNodePool,
     rng: Rng,
