@@ -39,6 +39,8 @@ type
   RandomPathSelector* = ref object of PathSelector
     rng: Rng
     length: int
+    sampleFrom: Opt[seq[PeerId]]
+      ## Identities every sampled hop is drawn from; none draws from the pool.
 
 method pathLength*(selector: PathSelector): int {.base, gcsafe, raises: [].} =
   ## Read-only packet length. Concrete strategies must implement this getter.
@@ -113,6 +115,33 @@ proc new*(
   doAssert validatePathLength(pathLength).isOk, "unsupported path length"
   T(nodePool: nodePool, rng: rng, length: pathLength)
 
+func distinctIds*(ids: openArray[PeerId]): seq[PeerId] =
+  ## Keep the first occurrence of each identity so repeats add no weight.
+  var seen: HashSet[PeerId]
+  for peerId in ids:
+    if not seen.containsOrIncl(peerId):
+      result.add(peerId)
+
+proc new*(
+    T: typedesc[RandomPathSelector],
+    nodePool: MixNodePool,
+    rng: Rng,
+    pathLength: int = DefaultPathLength,
+    sampleFrom: seq[PeerId],
+): T =
+  ## Draw every sampled hop only from the supplied identities. They are still
+  ## resolved through the pool for each path, so unknown or unusable ones are
+  ## skipped. With too few usable
+  ## identities, including an empty list, every request fails.
+  doAssert not rng.isNil, "path selection requires a CSPRNG"
+  doAssert validatePathLength(pathLength).isOk, "unsupported path length"
+  T(
+    nodePool: nodePool,
+    rng: rng,
+    length: pathLength,
+    sampleFrom: Opt.some(distinctIds(sampleFrom)),
+  )
+
 proc prepareFixedHops*(
     request: PathRequest, pathLength: int
 ): tuple[path: MixPath, excludedIds: HashSet[PeerId]] =
@@ -161,7 +190,12 @@ method samplePath*(
   var (path, reservedIds) = prepareFixedHops(request, pathLength)
   if request.constraints.fixedHops.len == path.len:
     return ok(path)
-  var candidateIds = selector.nodePool.peerIds()
+  # The draw consumes IDs, so work on a copy for this request.
+  var candidateIds =
+    if selector.sampleFrom.isSome:
+      selector.sampleFrom.get()
+    else:
+      selector.nodePool.peerIds()
   for position in 0 ..< path.len:
     if not request.constraints.fixedHops.hasKey(position):
       path[position] = ?selector.nodePool.drawPoolNode(
