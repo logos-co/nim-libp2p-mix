@@ -29,7 +29,8 @@ type
       ## Context for the strategy; callers supply purpose-specific constraints.
     constraints*: PathConstraints
 
-  MixPath* = seq[MixPubInfo]
+  MixPath* = seq[MixHop]
+    ## Each node carries its address already encoded for the Sphinx header.
 
   PathSelector* = ref object of RootObj
     nodePool*: MixNodePool
@@ -144,13 +145,18 @@ proc new*(
 
 proc prepareFixedHops*(
     request: PathRequest, pathLength: int
-): tuple[path: MixPath, excludedIds: HashSet[PeerId]] =
+): Result[tuple[path: MixPath, reservedIds: HashSet[PeerId]], string] =
   ## The request has already been validated by selectPath.
-  ## Reserve every fixed identity before sampling any unfilled position.
-  result.path = newSeq[MixPubInfo](pathLength)
+  ## Encode and place every fixed hop, and reserve every fixed identity
+  ## before sampling any unfilled position.
+  var
+    path = newSeq[MixHop](pathLength)
+    reservedIds: HashSet[PeerId]
   for position, info in request.constraints.fixedHops:
-    result.path[position] = info
-    result.excludedIds.incl(info.peerId)
+    path[position] = info.toMixHop().valueOr:
+      return err("unusable fixed hop")
+    reservedIds.incl(info.peerId)
+  ok((path, reservedIds))
 
 proc drawPoolNode*(
     pool: MixNodePool,
@@ -158,7 +164,7 @@ proc drawPoolNode*(
     candidateIds: var seq[PeerId],
     reservedIds: var HashSet[PeerId],
     excludedAtPosition: HashSet[PeerId] = default(HashSet[PeerId]),
-): Result[MixPubInfo, string] =
+): Result[MixHop, string] =
   ## Try IDs in random order until one can be reserved or the candidates run out.
   ## Restore IDs excluded only at this position so later hops can use them.
   ## The candidate count must fit the 32-bit range supported by rng.rand.
@@ -177,7 +183,7 @@ proc drawPoolNode*(
     let hop = pool.getHop(peerId).valueOr:
       continue
     reservedIds.incl(peerId)
-    return ok(hop.info)
+    return ok(hop)
   err("not enough usable mix nodes")
 
 method samplePath*(
@@ -187,7 +193,7 @@ method samplePath*(
     return err("missing CSPRNG")
 
   let pathLength = selector.pathLength
-  var (path, reservedIds) = prepareFixedHops(request, pathLength)
+  var (path, reservedIds) = ?prepareFixedHops(request, pathLength)
   if request.constraints.fixedHops.len == path.len:
     return ok(path)
   # The draw consumes IDs, so work on a copy for this request.
@@ -209,6 +215,7 @@ method samplePath*(
 proc selectPath*(
     selector: PathSelector, request: PathRequest
 ): Result[MixPath, string] {.gcsafe, raises: [].} =
+  ## Select and validate a path, keeping each node's encoded address.
   if selector.isNil or selector.nodePool.isNil:
     return err("missing selector or pool")
   let pathLength = selector.pathLength
@@ -219,18 +226,14 @@ proc selectPath*(
   if path.len != pathLength:
     return err("selector returned wrong path length")
   var used: HashSet[PeerId]
-  for position, info in path:
-    if info.peerId in used:
+  for position, hop in path:
+    let peerId = hop.info.peerId
+    if peerId in used:
       return err("selector repeated a node")
-    used.incl(info.peerId)
+    used.incl(peerId)
     if request.constraints.fixedHops.hasKey(position):
-      if info != request.constraints.fixedHops.getOrDefault(position):
+      if hop.info != request.constraints.fixedHops.getOrDefault(position):
         return err("selector changed a fixed hop")
-    else:
-      if info.peerId in request.constraints.excludedNodeIds.getOrDefault(position):
-        return err("selector returned an excluded node")
-      let current = selector.nodePool.get(info.peerId).valueOr:
-        return err("selector returned a node without usable pool information")
-      if current != info:
-        return err("selector returned stale or altered node information")
+    elif peerId in request.constraints.excludedNodeIds.getOrDefault(position):
+      return err("selector returned an excluded node")
   ok(path)

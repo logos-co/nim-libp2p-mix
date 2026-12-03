@@ -105,7 +105,7 @@ proc sampleSet(
   for _ in 0 ..< count:
     let node = pool.drawPoolNode(rng, remaining, reservedIds, excluded).valueOr:
       return err(error & " while filling session candidate set " & $index)
-    ids.add(node.peerId)
+    ids.add(node.info.peerId)
   ok(ids)
 
 proc init(
@@ -294,7 +294,7 @@ method samplePath*(
   if selector.state.hops.len == 0:
     return err("empty session path state")
 
-  var (path, reservedIds) = prepareFixedHops(request, selector.pathLength)
+  var (path, reservedIds) = ?prepareFixedHops(request, selector.pathLength)
   var positions: seq[int]
   for position in 0 ..< path.len:
     if not request.constraints.fixedHops.hasKey(position):

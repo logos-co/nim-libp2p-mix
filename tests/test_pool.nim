@@ -638,3 +638,12 @@ suite "MixNodePool record age":
     check pool.getHop(info, deadline + 1.nanoseconds).isNone
     info.mixPubKey = mixNodes[1].toMixPubInfo().mixPubKey
     check pool.getHop(info).isNone
+
+  test "a caller-supplied node is encoded once for the header":
+    let info = mixNodes[0].toMixPubInfo()
+    let hop = info.toMixHop().expect("encodable address")
+    check hop.info == info
+    check hop.addrBytes == multiAddrToBytes(info.peerId, info.multiAddr).get()
+    var unsupported = info
+    unsupported.multiAddr = MultiAddress.init("/ip4/0.0.0.0").get()
+    check unsupported.toMixHop().isErr

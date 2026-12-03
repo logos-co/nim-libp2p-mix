@@ -1011,24 +1011,22 @@ proc pathConstraints(
 
 proc preparePath(
     mixProto: MixProtocol, path: MixPath
-): Result[
-    tuple[publicKeys: seq[FieldElement], delays: seq[Delay], hops: seq[Hop]], string
-] =
+): tuple[publicKeys: seq[FieldElement], delays: seq[Delay], hops: seq[Hop]] =
+  ## Reuse each hop's address as the selector encoded it.
   var
     publicKeys: seq[FieldElement]
     delays: seq[Delay]
     hops: seq[Hop]
   for position, node in path:
-    let address = ?multiAddrToBytes(node.peerId, node.multiAddr)
-    publicKeys.add(node.mixPubKey)
-    hops.add(Hop.init(address))
+    publicKeys.add(node.info.mixPubKey)
+    hops.add(Hop.init(node.addrBytes))
     delays.add(
       if position == path.high:
         NoDelay
       else:
         mixProto.delayStrategy.generateForEntry()
     )
-  ok((publicKeys, delays, hops))
+  (publicKeys, delays, hops)
 
 method buildSurb*(
     mixProto: MixProtocol,
@@ -1050,8 +1048,8 @@ method buildSurb*(
   let path = activeSelector.selectPath(request).valueOr:
     mix_messages_error.inc(labelValues = ["Entry/SURB", "LOW_MIX_POOL"])
     return err(error)
-  let (publicKeys, delays, hops) = ?mixProto.preparePath(path)
-  let pathPeerIds = path[0 ..< path.high].mapIt(it.peerId)
+  let (publicKeys, delays, hops) = mixProto.preparePath(path)
+  let pathPeerIds = path[0 ..< path.high].mapIt(it.info.peerId)
   var created = ?createSURB(publicKeys, delays, hops, id, mixProto.rng)
   let ring = mixProto.keyRing.valueOr:
     return ok(SurbBuild(surb: move(created.surb), credential: move(created.credential)))
@@ -1398,12 +1396,11 @@ proc sendLocal(
       if error == "not enough usable mix nodes": "LOW_MIX_POOL" else: "PATH_SELECTION"
     mix_messages_error.inc(labelValues = ["Entry", reason])
     return err(error)
-  let (publicKeys, delays, hop) = mixProto.preparePath(path).valueOr:
-    return err(error)
+  let (publicKeys, delays, hop) = mixProto.preparePath(path)
   let
-    exitPeerId = path[^1].peerId
-    nextHopPeerId = path[0].peerId
-    nextHopAddr = path[0].multiAddr
+    exitPeerId = path[^1].info.peerId
+    nextHopPeerId = path[0].info.peerId
+    nextHopAddr = path[0].info.multiAddr
 
   # Encode destination
   let destHop =
@@ -1721,9 +1718,9 @@ proc buildCoverPacket*(
   let path = mixProto.coverPathSelector.selectPath(request).valueOr:
     mix_messages_error.inc(labelValues = ["Cover", "LOW_MIX_POOL"])
     return err(error)
-  let (publicKeys, delays, hops) = mixProto.preparePath(path).valueOr:
-    return err(error)
-  let recordsStaleAt = mixProto.nodePool.staleAt(path[0 ..< path.high].mapIt(it.peerId))
+  let (publicKeys, delays, hops) = mixProto.preparePath(path)
+  let recordsStaleAt =
+    mixProto.nodePool.staleAt(path[0 ..< path.high].mapIt(it.info.peerId))
 
   # Identify cover packets at exit processing
   let maxMsgSize = getMaxMessageSizeForCodec(CoverTrafficCodec).valueOr:
@@ -1748,7 +1745,7 @@ proc buildCoverPacket*(
       (await mixProto.generateAndAppendProof(serialized, "Cover", Opt.some(epoch))).valueOr:
         return err("Failed to generate proof for cover packet: " & error)
 
-  let firstNode = path[0]
+  let firstNode = path[0].info
   return ok(
     CoverPacketBuild(
       packet: packetToSend,
