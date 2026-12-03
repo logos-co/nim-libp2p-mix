@@ -12,7 +12,9 @@ import ./[path_selection, serialization, pool]
 type SessionSelectorParams* = object
   ## All fields are required; these parameters are copied at construction.
   pathLength*: int
-  hopCount*: int ## Number of session candidate sets, separate from caller-fixed hops.
+  hopCount*: int
+    ## Number of session candidate sets, at most pathLength - 1. Caller-fixed
+    ## hops are separate.
   candidatesPerHop*: int
 
 type SessionProfile* {.pure.} = enum
@@ -23,13 +25,16 @@ type SessionProfile* {.pure.} = enum
 func params*(profile: SessionProfile): SessionSelectorParams =
   ## Presets only: construction initializes private state once per session.
   ## Profiles do not change the default random selector used by Mix.
+  ## Lengths include the endpoint that Mix fixes last (the destination as
+  ## exit, or this node on a reply path), so each profile keeps one pool hop
+  ## beyond its retained sets: Lite 5-R-R, Standard 5-5-R, Strict 3-3-3-R.
   case profile
   of SessionProfile.Lite:
-    SessionSelectorParams(pathLength: 3, hopCount: 1, candidatesPerHop: 5)
+    SessionSelectorParams(pathLength: 4, hopCount: 1, candidatesPerHop: 5)
   of SessionProfile.Standard:
-    SessionSelectorParams(pathLength: 3, hopCount: 2, candidatesPerHop: 5)
+    SessionSelectorParams(pathLength: 4, hopCount: 2, candidatesPerHop: 5)
   of SessionProfile.Strict:
-    SessionSelectorParams(pathLength: 4, hopCount: 3, candidatesPerHop: 3)
+    SessionSelectorParams(pathLength: 5, hopCount: 3, candidatesPerHop: 3)
 
 type
   SessionHopKind {.pure.} = enum
@@ -120,7 +125,8 @@ proc init(
   ## Validate the hop descriptions, then draw sampled sets once. Retained sets
   ## are disjoint. Current metadata and request constraints are checked during
   ## path selection.
-  if hops.len < 1 or hops.len > pathLength:
+  # send and createSurb fix one endpoint, leaving pathLength - 1 relay hops.
+  if hops.len < 1 or hops.len > pathLength - 1:
     return err("unsupported session hop count")
   var
     state: T
@@ -237,7 +243,7 @@ proc new*(
   ## Initialize once from currently usable pool nodes. State stays private
   ## and fixed for this session; request failures never replenish its sets.
   ?validateInputs(nodePool, rng, params.pathLength)
-  if params.hopCount < 1 or params.hopCount > params.pathLength:
+  if params.hopCount < 1 or params.hopCount > params.pathLength - 1:
     return err("unsupported session hop count")
   if params.candidatesPerHop < 1:
     return err("session candidate count must be positive")
@@ -258,7 +264,7 @@ proc new*(
   ## from the supplied identities. Hops without a retained set still draw
   ## from the whole pool. An empty list cannot fill a set.
   ?validateInputs(nodePool, rng, params.pathLength)
-  if params.hopCount < 1 or params.hopCount > params.pathLength:
+  if params.hopCount < 1 or params.hopCount > params.pathLength - 1:
     return err("unsupported session hop count")
   if params.candidatesPerHop < 1:
     return err("session candidate count must be positive")
