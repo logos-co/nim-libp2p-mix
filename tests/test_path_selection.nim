@@ -516,6 +516,118 @@ suite "Session profiles":
       check SessionPathSelector.new(pool, rng(), params).error ==
         "not enough usable mix nodes for session candidate sets"
 
+suite "Session hop descriptions":
+  var
+    pool: MixNodePool
+    nodes: seq[MixPubInfo]
+    ids: seq[PeerId]
+
+  setup:
+    pool = MixNodePool.new(PeerStore.new())
+    nodes =
+      MixNodeInfo.generateRandomMany(MaxPathLength + 3, rng()).mapIt(it.toMixPubInfo())
+    # The last node is the caller-fixed endpoint and stays outside the pool.
+    pool.add(nodes[0 ..< nodes.high])
+    ids = nodes.mapIt(it.peerId)
+
+  test "a random hop can precede a retained set, mirrored for SURBs":
+    let retained = @[ids[0], ids[1]]
+    let selector = SessionPathSelector
+      .new(pool, rng(), hops = [randomHop(), explicitHop(retained)], pathLength = 5)
+      .get()
+    var request = PathRequest(purpose: PathPurpose.Forward)
+    request.constraints.fixedHops[4] = nodes[^1]
+    for _ in 0 ..< 20:
+      request.purpose = PathPurpose.Forward
+      check selector.selectPath(request).get()[1].peerId in retained
+      request.purpose = PathPurpose.Surb
+      check selector.selectPath(request).get()[2].peerId in retained
+
+  test "hop exclusions apply only at their own hop":
+    # Only nodes[0] is allowed at the hop next to the initiator. nodes[1] is
+    # excluded there but remains the retained candidate of the next hop.
+    let hops = [randomHop(excluded = ids[1 .. 6]), explicitHop(@[ids[1]])]
+    let selector = SessionPathSelector.new(pool, rng(), hops = hops).get()
+    var request = PathRequest(purpose: PathPurpose.Forward)
+    request.constraints.fixedHops[2] = nodes[^1]
+    check selector.selectPath(request).get() == @[nodes[0], nodes[1], nodes[^1]]
+    request.purpose = PathPurpose.Surb
+    check selector.selectPath(request).get() == @[nodes[1], nodes[0], nodes[^1]]
+    # Request exclusions combine with the session's exclusions for that hop.
+    request.purpose = PathPurpose.Forward
+    request.constraints.excludeNodesAt(0, [ids[0]])
+    check selector.selectPath(request).error == "not enough usable mix nodes"
+    request.constraints.excludedNodeIds.clear()
+    check selector.selectPath(request).get() == @[nodes[0], nodes[1], nodes[^1]]
+
+  test "hops beyond the list draw from the pool without session exclusions":
+    let selector = SessionPathSelector
+      .new(pool, rng(), hops = [explicitHop(@[ids[0]])], pathLength = 4)
+      .get()
+    var request = PathRequest(purpose: PathPurpose.Forward)
+    request.constraints.fixedHops[3] = nodes[^1]
+    let path = selector.selectPath(request).get()
+    check path[0] == nodes[0]
+    check path[1].peerId in ids[1 .. 6]
+    check path[2].peerId in ids[1 .. 6]
+
+  test "sampled sets avoid their exclusions and other retained sets":
+    let hops = [sampledHop(2, excluded = ids[0 .. 2]), explicitHop(@[ids[3]])]
+    let selector = SessionPathSelector.new(pool, rng(), hops = hops).get()
+    var request = PathRequest(purpose: PathPurpose.Forward)
+    request.constraints.fixedHops[2] = nodes[^1]
+    for _ in 0 ..< 30:
+      let path = selector.selectPath(request).get()
+      check path[0].peerId in ids[4 .. 6]
+      check path[1] == nodes[3]
+    # Only three pool nodes are left for a sampled set of four.
+    let tooLarge = [sampledHop(4, excluded = ids[0 .. 2]), explicitHop(@[ids[3]])]
+    check SessionPathSelector.new(pool, rng(), hops = tooLarge).error ==
+      "not enough usable mix nodes while filling session candidate set 0"
+
+  test "retained sets can be sampled from a supplied list only":
+    let params = SessionSelectorParams(pathLength: 3, hopCount: 2, candidatesPerHop: 2)
+    # Repeats add no weight; the last identity has no pool record and is skipped.
+    let allowed = ids[0 .. 3] & @[ids[0], ids[^1]]
+    let selector =
+      SessionPathSelector.new(pool, rng(), params, sampleFrom = allowed).get()
+    var request = PathRequest(purpose: PathPurpose.Forward)
+    request.constraints.fixedHops[2] = nodes[^1]
+    for _ in 0 ..< 30:
+      let path = selector.selectPath(request).get()
+      check path[0].peerId in ids[0 .. 3]
+      check path[1].peerId in ids[0 .. 3]
+    # Three usable identities cannot fill two disjoint sets of two.
+    check SessionPathSelector.new(pool, rng(), params, sampleFrom = ids[0 .. 2]).error ==
+      "not enough usable mix nodes while filling session candidate set 1"
+    check SessionPathSelector.new(pool, rng(), params, sampleFrom = newSeq[PeerId]()).error ==
+      "not enough usable mix nodes for session candidate sets"
+    # A single hop combines its supplied list with its own exclusions.
+    let hops = [sampledHopFrom(ids[0 .. 2], 1, excluded = @[ids[0], ids[1]])]
+    let single = SessionPathSelector.new(pool, rng(), hops = hops).get()
+    for _ in 0 ..< 10:
+      check single.selectPath(request).get()[0] == nodes[2]
+
+  test "invalid hop descriptions are rejected":
+    let a = ids[0]
+    let cases = [
+      (@[randomHop()], "session requires at least one retained candidate set"),
+      (newSeq[SessionHop](), "unsupported session hop count"),
+      (
+        @[explicitHop(@[a], excluded = @[a])],
+        "session candidate is excluded at its own hop",
+      ),
+      (@[explicitHop(@[a]), explicitHop(@[a])], "duplicate session candidate identity"),
+      (@[explicitHop(newSeq[PeerId]())], "session candidate sets must not be empty"),
+      (@[sampledHop(0)], "session candidate count must be positive"),
+      (
+        @[explicitHop(@[a]), randomHop(), randomHop(), randomHop()],
+        "unsupported session hop count",
+      ),
+    ]
+    for (hops, expected) in cases:
+      check SessionPathSelector.new(pool, rng(), hops = hops).error == expected
+
 suite "Session path selection":
   var
     pool: MixNodePool
