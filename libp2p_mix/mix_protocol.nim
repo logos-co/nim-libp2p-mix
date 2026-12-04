@@ -1472,7 +1472,9 @@ proc sendLocal(
     return err(fmt"Error building message: {error[0]}")
 
   # Wrap in Sphinx packet
-  let sphinxPacket = wrapInSphinxPacket(message, publicKeys, delays, hop, destHop).valueOr:
+  let sphinxPacket = wrapInSphinxPacket(
+    message, publicKeys, delays, hop, destHop, mixProto.rng
+  ).valueOr:
     mix_messages_error.inc(labelValues = ["Entry", "NON_RECOVERABLE"])
     return err(fmt"Failed to wrap in sphinx packet: {error}")
 
@@ -1714,7 +1716,9 @@ proc buildCoverPacket*(
   let message = buildMessage(move(randomPayload), CoverTrafficCodec).valueOr:
     return err("Error building cover message: " & error[0])
 
-  let sphinxPacket = wrapInSphinxPacket(message, publicKeys, delays, hops, Hop()).valueOr:
+  let sphinxPacket = wrapInSphinxPacket(
+    message, publicKeys, delays, hops, Hop(), mixProto.rng
+  ).valueOr:
     return err("Failed to wrap cover sphinx packet: " & error)
 
   let serialized = sphinxPacket.serialize()
