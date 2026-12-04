@@ -224,11 +224,6 @@ proc runPoolSizeLoop(mixProto: MixProtocol) {.async: (raises: [CancelledError]).
   heartbeat "Mix pool size", PoolSizeUpdateInterval:
     mix_pool_size.set(mixProto.nodePool.countUsable().int64)
 
-proc hopIsBackedOff(mixProto: MixProtocol, peerId: PeerId): bool =
-  ## True while `peerId` waits out a failed dial. Only the first hop is filtered.
-  ## It is the one hop this node both selects and dials.
-  Moment.now() < mixProto.backedOffUntil.getOrDefault(peerId)
-
 proc backOffHop(mixProto: MixProtocol, peerId: PeerId, failure: ref DialFailedError) =
   ## Record a failed dial of `peerId`, and delete the entries whose backoff ended.
   ## An `OtherAddressDialError` records nothing.
@@ -1004,8 +999,11 @@ proc pathConstraints(
     constraints.fixedHops[pathLength - 1] = ?mixProto.localMixPubInfo()
   constraints.excludeNodes(pathLength, [mixProto.mixNodeInfo.peerId])
   if purpose in {PathPurpose.Forward, PathPurpose.Cover}:
-    for peerId in mixProto.backedOffUntil.keys:
-      if mixProto.hopIsBackedOff(peerId):
+    # A peer waiting out a failed dial is not the first hop. Only the first
+    # hop is filtered: it is the one hop this node both selects and dials.
+    let now = Moment.now()
+    for peerId, until in mixProto.backedOffUntil:
+      if now < until:
         constraints.excludeNodesAt(0, [peerId])
   ok(constraints)
 
