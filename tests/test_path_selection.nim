@@ -847,7 +847,7 @@ suite "Mix path selection integration":
     mix.nodePool.add(nodes[0 .. 3])
     shared = RecordingSelector(nodePool: mix.nodePool)
     session = RecordingSelector(nodePool: mix.nodePool)
-    mix.coverPathSelector = shared
+    mix.setCoverPathSelector(shared).expect("set cover selector")
     waitFor mix.start()
 
   teardown:
@@ -957,15 +957,15 @@ suite "Mix path selection integration":
     check cover.constraints.fixedHops.getOrDefault(DefaultPathLength - 1) == nodes[0]
     check cover.hasExclusions(DefaultPathLength, [nodes[0].peerId])
     # A custom selector must match the cover configuration (three by default).
-    shared = RecordingSelector(nodePool: mix.nodePool, length: 4)
-    mix.coverPathSelector = shared
-    check (waitFor mix.buildCoverPacket(0)).error ==
+    let mismatch = RecordingSelector(nodePool: mix.nodePool, length: 4)
+    check mix.setCoverPathSelector(mismatch).error ==
       "cover selector path length does not match cover configuration"
-    check shared.requests.len == 0
+    check mix.coverPathSelector == shared
+    check mismatch.requests.len == 0
 
   test "omitted selectors reuse the normal default while explicit choices override it":
     let normal = RecordingSelector(nodePool: mix.nodePool, length: 4)
-    mix.defaultPathSelector = normal
+    mix.setDefaultPathSelector(normal).expect("set default selector")
     check (waitFor mix.send(nodes[4], "/test/1.0.0", @[1.byte])).error ==
       "test selector invoked"
     check (
@@ -1014,11 +1014,13 @@ suite "Mix path selection integration":
     check normal.requests.len == 4
     check mix.defaultPathSelector == normal
     check mix.coverPathSelector == shared
-    mix.defaultPathSelector = nil
-    check (waitFor mix.send(nodes[4], "/test/1.0.0", @[1.byte])).error ==
-      "missing selector or pool"
-    check mix.createSurb(MixDestination.exitNode(nodes[4].peerId)).error ==
-      "missing selector or pool"
+    # A missing selector is rejected when set and leaves the current one in place.
+    check mix.setDefaultPathSelector(nil).error == "path selector must not be nil"
+    check mix.setCoverPathSelector(nil).error == "path selector must not be nil"
+    check not compiles(mix.defaultPathSelector = nil)
+    check not compiles(mix.coverPathSelector = nil)
+    check mix.defaultPathSelector == normal
+    check mix.coverPathSelector == shared
 
   test "selector and explicit length cannot be supplied together":
     check not compiles(
@@ -1216,9 +1218,10 @@ suite "Configured cover paths":
         nodePool: mix.nodePool,
         length: (if length == DefaultPathLength: 4 else: DefaultPathLength),
       )
-      mix.coverPathSelector = mismatch
-      check (waitFor mix.buildCoverPacket(0)).error ==
+      let configured = mix.coverPathSelector
+      check mix.setCoverPathSelector(mismatch).error ==
         "cover selector path length does not match cover configuration"
+      check mix.coverPathSelector == configured
       check mismatch.requests.len == 0
 
 suite "Session selector round trips":

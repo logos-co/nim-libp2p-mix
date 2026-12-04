@@ -79,10 +79,10 @@ type
     mixNodeInfo: MixNodeInfo
     switch*: Switch
     relayPool: MixNodePool
-    defaultPathSelector*: PathSelector
+    defaultSelector: PathSelector
       ## Shared by sends and SURB creation when no selector is supplied.
       ## Initially random with DefaultPathLength; session selectors stay caller-owned.
-    coverPathSelector*: PathSelector
+    coverSelector: PathSelector
       ## Separate shared selector matching the cover strategy's configured length.
     tagManager: TagManager
     exitLayer: ExitLayer
@@ -128,9 +128,46 @@ func nodePool*(mixProto: MixProtocol): MixNodePool =
   ## Relays can be added and removed from the pool configured during initialization.
   mixProto.relayPool
 
+func defaultPathSelector*(mixProto: MixProtocol): PathSelector =
+  ## The selector for sends and SURB creation when the caller supplies none.
+  mixProto.defaultSelector
+
+func coverPathSelector*(mixProto: MixProtocol): PathSelector =
+  ## The selector for cover packets.
+  mixProto.coverSelector
+
+proc coverPathLength(mixProto: MixProtocol): int =
+  ## The loop length of the configured cover strategy, or the default without one.
+  if mixProto.coverTraffic.isSome:
+    mixProto.coverTraffic.get().pathLength
+  else:
+    DefaultPathLength
+
+proc setDefaultPathSelector*(
+    mixProto: MixProtocol, selector: PathSelector
+): Result[void, string] =
+  ## Replace the selector for sends and SURB creation that supply none. This
+  ## also changes their path length. Cover packets are not affected.
+  if selector.isNil:
+    return err("path selector must not be nil")
+  mixProto.defaultSelector = selector
+  ok()
+
+proc setCoverPathSelector*(
+    mixProto: MixProtocol, selector: PathSelector
+): Result[void, string] =
+  ## Replace the selector for cover packets. Its length must match the cover
+  ## strategy's configured length, so the emission schedule stays valid.
+  if selector.isNil:
+    return err("path selector must not be nil")
+  if selector.pathLength != mixProto.coverPathLength():
+    return err("cover selector path length does not match cover configuration")
+  mixProto.coverSelector = selector
+  ok()
+
 proc resolvePathSelector(mixProto: MixProtocol, selector: PathSelector): PathSelector =
   ## Explicit selectors override the shared default for normal traffic.
-  if selector.isNil: mixProto.defaultPathSelector else: selector
+  if selector.isNil: mixProto.defaultSelector else: selector
 
 proc registerMixDeliveryHandler*(
     mixProto: MixProtocol, service: string, handler: MixDeliveryHandler
@@ -1712,18 +1749,16 @@ proc buildCoverPacket*(
   ## Build a cover Sphinx packet with a loop path (self = exit node),
   ## random payload. Use coverPathSelector so a future strategy can apply
   ## pool eligibility/liveness policy without changing this builder.
-  var pathLength = DefaultPathLength
-  if mixProto.coverTraffic.isSome:
-    pathLength = mixProto.coverTraffic.get().pathLength
+  let pathLength = mixProto.coverPathLength()
   ?validatePathLength(pathLength)
-  if not mixProto.coverPathSelector.isNil and
-      mixProto.coverPathSelector.pathLength != pathLength:
+  # The setter checks this too, but the cover strategy can be replaced later.
+  if not mixProto.coverSelector.isNil and mixProto.coverSelector.pathLength != pathLength:
     return err("cover selector path length does not match cover configuration")
   let request = PathRequest(
     purpose: PathPurpose.Cover,
     constraints: ?mixProto.pathConstraints(PathPurpose.Cover, pathLength),
   )
-  let path = ?mixProto.selectPathFor(mixProto.coverPathSelector, request, "Cover")
+  let path = ?mixProto.selectPathFor(mixProto.coverSelector, request, "Cover")
   let (publicKeys, delays, hops) = mixProto.preparePath(path)
   let recordsStaleAt =
     mixProto.nodePool.staleAt(path[0 ..< path.high].mapIt(it.info.peerId))
@@ -1959,11 +1994,11 @@ proc init*(
   mixProto.switch = switch
   mixProto.rng = switch.rng
   mixProto.relayPool = MixNodePool.new(switch.peerStore, hopAddressPolicy, maxRecordAge)
-  mixProto.defaultPathSelector = RandomPathSelector.new(mixProto.nodePool, mixProto.rng)
+  mixProto.defaultSelector = RandomPathSelector.new(mixProto.nodePool, mixProto.rng)
   var coverPathLength = DefaultPathLength
   if coverTraffic.isSome:
     coverPathLength = coverTraffic.get().pathLength
-  mixProto.coverPathSelector =
+  mixProto.coverSelector =
     RandomPathSelector.new(mixProto.nodePool, mixProto.rng, coverPathLength)
   mixProto.tagManager = tagManager
   mixProto.keyRing = keyRing
