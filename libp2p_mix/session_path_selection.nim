@@ -104,7 +104,7 @@ proc sampleSet(
   var ids: seq[PeerId]
   for _ in 0 ..< count:
     let node = pool.drawPoolNode(rng, remaining, reservedIds, excluded).valueOr:
-      return err(error & " while filling session candidate set " & $index)
+      return err(error.message & " while filling session candidate set " & $index)
     ids.add(node.info.peerId)
   ok(ids)
 
@@ -285,14 +285,14 @@ proc new*(
 
 method samplePath*(
     selector: SessionPathSelector, request: PathRequest
-): Result[MixPath, string] {.gcsafe, raises: [].} =
+): Result[MixPath, PathSelectionError] {.gcsafe, raises: [].} =
   ## selectPath validates the request and the completed path around this method.
   if request.purpose == PathPurpose.Cover:
-    return err("session selector does not support cover paths")
+    return err(invalidRequest("session selector does not support cover paths"))
   if selector.rng.isNil:
-    return err("missing CSPRNG")
+    return err(invalidSelector("missing CSPRNG"))
   if selector.state.hops.len == 0:
-    return err("empty session path state")
+    return err(invalidSelector("empty session path state"))
 
   var (path, reservedIds) = ?prepareFixedHops(request, selector.pathLength)
   var positions: seq[int]
@@ -301,7 +301,8 @@ method samplePath*(
       positions.add(position)
   let sessionHops = selector.state.hops.len
   if positions.len < sessionHops:
-    return err("not enough unfilled positions for session candidate sets")
+    return
+      err(invalidRequest("not enough unfilled positions for session candidate sets"))
   if request.purpose == PathPurpose.Surb:
     positions.reverse()
 
@@ -319,7 +320,10 @@ method samplePath*(
       selector.state.excludedAt(request, index, position),
     ).valueOr:
       return err(
-        error & " in session candidate set " & $index & " at path position " & $position
+        poolShortage(
+          error.message & " in session candidate set " & $index & " at path position " &
+            $position
+        )
       )
 
   # Remaining hops draw from the pool: listed random hops, then unlisted ones.

@@ -1007,6 +1007,22 @@ proc pathConstraints(
         constraints.excludeNodesAt(0, [peerId])
   ok(constraints)
 
+proc selectPathFor(
+    mixProto: MixProtocol, selector: PathSelector, request: PathRequest, origin: string
+): Result[MixPath, string] {.gcsafe, raises: [].} =
+  ## Select a path and count a failure under `origin`, with the label chosen
+  ## from the kind of error and not from its text.
+  let path = selector.selectPath(request).valueOr:
+    let reason =
+      case error.kind
+      of PathSelectionErrorKind.PoolShortage:
+        "LOW_MIX_POOL"
+      of PathSelectionErrorKind.InvalidRequest, PathSelectionErrorKind.InvalidSelector:
+        "PATH_SELECTION"
+    mix_messages_error.inc(labelValues = [origin, reason])
+    return err(error.message)
+  ok(path)
+
 proc preparePath(
     mixProto: MixProtocol, path: MixPath
 ): tuple[publicKeys: seq[FieldElement], delays: seq[Delay], hops: seq[Hop]] =
@@ -1043,9 +1059,7 @@ method buildSurb*(
     constraints:
       ?mixProto.pathConstraints(PathPurpose.Surb, pathLength, destPeerId, exitPeerId),
   )
-  let path = activeSelector.selectPath(request).valueOr:
-    mix_messages_error.inc(labelValues = ["Entry/SURB", "LOW_MIX_POOL"])
-    return err(error)
+  let path = ?mixProto.selectPathFor(activeSelector, request, "Entry/SURB")
   let (publicKeys, delays, hops) = mixProto.preparePath(path)
   let pathPeerIds = path[0 ..< path.high].mapIt(it.info.peerId)
   var created = ?createSURB(publicKeys, delays, hops, id, mixProto.rng)
@@ -1389,11 +1403,7 @@ proc sendLocal(
       PathPurpose.Forward, pathLength, destination.peerId, fixedExit = fixedExit
     ),
   )
-  let path = activeSelector.selectPath(request).valueOr:
-    let reason =
-      if error == "not enough usable mix nodes": "LOW_MIX_POOL" else: "PATH_SELECTION"
-    mix_messages_error.inc(labelValues = ["Entry", reason])
-    return err(error)
+  let path = ?mixProto.selectPathFor(activeSelector, request, "Entry")
   let (publicKeys, delays, hop) = mixProto.preparePath(path)
   let
     exitPeerId = path[^1].info.peerId
@@ -1713,9 +1723,7 @@ proc buildCoverPacket*(
     purpose: PathPurpose.Cover,
     constraints: ?mixProto.pathConstraints(PathPurpose.Cover, pathLength),
   )
-  let path = mixProto.coverPathSelector.selectPath(request).valueOr:
-    mix_messages_error.inc(labelValues = ["Cover", "LOW_MIX_POOL"])
-    return err(error)
+  let path = ?mixProto.selectPathFor(mixProto.coverPathSelector, request, "Cover")
   let (publicKeys, delays, hops) = mixProto.preparePath(path)
   let recordsStaleAt =
     mixProto.nodePool.staleAt(path[0 ..< path.high].mapIt(it.info.peerId))

@@ -32,6 +32,17 @@ type
   MixPath* = seq[MixHop]
     ## Each node carries its address already encoded for the Sphinx header.
 
+  PathSelectionErrorKind* {.pure.} = enum
+    PoolShortage ## Not enough usable nodes to fill a position.
+    InvalidRequest ## Bad constraints, or a request this selector cannot serve.
+    InvalidSelector
+      ## Missing selector, pool or CSPRNG, an unsupported length, or a result
+      ## that breaks the request.
+
+  PathSelectionError* = object
+    kind*: PathSelectionErrorKind
+    message*: string
+
   PathSelector* = ref object of RootObj
     nodePool*: MixNodePool
       ## Shared pool reference, not a copy. Strategies read current node data
@@ -49,6 +60,18 @@ method pathLength*(selector: PathSelector): int {.base, gcsafe, raises: [].} =
 
 method pathLength*(selector: RandomPathSelector): int {.gcsafe, raises: [].} =
   selector.length
+
+func poolShortage*(message: string): PathSelectionError =
+  PathSelectionError(kind: PathSelectionErrorKind.PoolShortage, message: message)
+
+func invalidRequest*(message: string): PathSelectionError =
+  PathSelectionError(kind: PathSelectionErrorKind.InvalidRequest, message: message)
+
+func invalidSelector*(message: string): PathSelectionError =
+  PathSelectionError(kind: PathSelectionErrorKind.InvalidSelector, message: message)
+
+func `$`*(error: PathSelectionError): string =
+  error.message
 
 func validatePathLength*(pathLength: int): Result[void, string] =
   if pathLength < MinPathLength or pathLength > MaxPathLength:
@@ -73,33 +96,36 @@ proc hasRoutingInfo(info: MixPubInfo): bool =
   info.mixPubKey != default(FieldElement) and
     multiAddrToBytes(info.peerId, info.multiAddr).isOk
 
-proc validatePathRequest*(request: PathRequest, pathLength: int): Result[void, string] =
+proc validatePathRequest*(
+    request: PathRequest, pathLength: int
+): Result[void, PathSelectionError] =
   ## Validate before selecting any nodes. This checks request structure and
   ## fixed-hop encoding requirements against the selector-provided length,
   ## not liveness or reputation eligibility.
-  ?validatePathLength(pathLength)
+  validatePathLength(pathLength).isOkOr:
+    return err(invalidSelector(error))
 
   for position in request.constraints.excludedNodeIds.keys:
     if position < 0 or position >= pathLength:
-      return err("excluded hop index outside path")
+      return err(invalidRequest("excluded hop index outside path"))
 
   var fixedIds: HashSet[PeerId]
   for position, info in request.constraints.fixedHops:
     if position < 0 or position >= pathLength:
-      return err("fixed hop index outside path")
+      return err(invalidRequest("fixed hop index outside path"))
     if info.peerId in fixedIds:
-      return err("duplicate fixed hop identity")
+      return err(invalidRequest("duplicate fixed hop identity"))
     if not hasRoutingInfo(info):
-      return err("unusable fixed hop")
+      return err(invalidRequest("unusable fixed hop"))
     if info.peerId in request.constraints.excludedNodeIds.getOrDefault(position):
-      return err("fixed hop is excluded at its position")
+      return err(invalidRequest("fixed hop is excluded at its position"))
     fixedIds.incl(info.peerId)
   ok()
 
 method samplePath*(
     selector: PathSelector, request: PathRequest
-): Result[MixPath, string] {.base, gcsafe, raises: [].} =
-  ## Here is where the path selection strategy does it's job:
+): Result[MixPath, PathSelectionError] {.base, gcsafe, raises: [].} =
+  ## Here is where the path selection strategy does its job:
   ## - Apply path request constraints
   ## - Fill-in the rest of the mix nodes in the path based on the strategy and the current pool state
   ## - return an error if it is not possible to fulfil the request
@@ -145,7 +171,7 @@ proc new*(
 
 proc prepareFixedHops*(
     request: PathRequest, pathLength: int
-): Result[tuple[path: MixPath, reservedIds: HashSet[PeerId]], string] =
+): Result[tuple[path: MixPath, reservedIds: HashSet[PeerId]], PathSelectionError] =
   ## The request has already been validated by selectPath.
   ## Encode and place every fixed hop, and reserve every fixed identity
   ## before sampling any unfilled position.
@@ -154,7 +180,7 @@ proc prepareFixedHops*(
     reservedIds: HashSet[PeerId]
   for position, info in request.constraints.fixedHops:
     path[position] = info.toMixHop().valueOr:
-      return err("unusable fixed hop")
+      return err(invalidRequest("unusable fixed hop"))
     reservedIds.incl(info.peerId)
   ok((path, reservedIds))
 
@@ -164,7 +190,7 @@ proc drawPoolNode*(
     candidateIds: var seq[PeerId],
     reservedIds: var HashSet[PeerId],
     excludedAtPosition: HashSet[PeerId] = default(HashSet[PeerId]),
-): Result[MixHop, string] =
+): Result[MixHop, PathSelectionError] =
   ## Try IDs in random order until one can be reserved or the candidates run out.
   ## Restore IDs excluded only at this position so later hops can use them.
   ## The candidate count must fit the 32-bit range supported by rng.rand.
@@ -184,13 +210,13 @@ proc drawPoolNode*(
       continue
     reservedIds.incl(peerId)
     return ok(hop)
-  err("not enough usable mix nodes")
+  err(poolShortage("not enough usable mix nodes"))
 
 method samplePath*(
     selector: RandomPathSelector, request: PathRequest
-): Result[MixPath, string] {.gcsafe, raises: [].} =
+): Result[MixPath, PathSelectionError] {.gcsafe, raises: [].} =
   if selector.rng.isNil:
-    return err("missing CSPRNG")
+    return err(invalidSelector("missing CSPRNG"))
 
   let pathLength = selector.pathLength
   var (path, reservedIds) = ?prepareFixedHops(request, pathLength)
@@ -214,26 +240,26 @@ method samplePath*(
 
 proc selectPath*(
     selector: PathSelector, request: PathRequest
-): Result[MixPath, string] {.gcsafe, raises: [].} =
+): Result[MixPath, PathSelectionError] {.gcsafe, raises: [].} =
   ## Select and validate a path, keeping each node's encoded address.
   if selector.isNil or selector.nodePool.isNil:
-    return err("missing selector or pool")
+    return err(invalidSelector("missing selector or pool"))
   let pathLength = selector.pathLength
   ?request.validatePathRequest(pathLength)
 
   ## call the path selector and validate the returned path.
   let path = ?selector.samplePath(request)
   if path.len != pathLength:
-    return err("selector returned wrong path length")
+    return err(invalidSelector("selector returned wrong path length"))
   var used: HashSet[PeerId]
   for position, hop in path:
     let peerId = hop.info.peerId
     if peerId in used:
-      return err("selector repeated a node")
+      return err(invalidSelector("selector repeated a node"))
     used.incl(peerId)
     if request.constraints.fixedHops.hasKey(position):
       if hop.info != request.constraints.fixedHops.getOrDefault(position):
-        return err("selector changed a fixed hop")
+        return err(invalidSelector("selector changed a fixed hop"))
     elif peerId in request.constraints.excludedNodeIds.getOrDefault(position):
-      return err("selector returned an excluded node")
+      return err(invalidSelector("selector returned an excluded node"))
   ok(path)
