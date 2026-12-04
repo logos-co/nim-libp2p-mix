@@ -340,10 +340,11 @@ proc wrapInSphinxPacket*(
     delay: openArray[Delay],
     hop: openArray[Hop],
     destHop: Hop,
+    rng: Rng,
 ): Result[SphinxPacket, string] =
-  let rng = newRng()
   if rng.isNil:
-    return err("Failed to create Rng with system randomness")
+    return err("rng must not be nil")
+
   # Compute alpha and shared secrets
   var (alpha_0, s) = computeAlpha(publicKeys, rng).valueOr:
     return err("Error in alpha generation: " & error)
