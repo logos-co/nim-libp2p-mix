@@ -236,6 +236,12 @@ proc getHop*(
     )
   )
 
+proc toMixHop*(info: MixPubInfo): Result[MixHop, string] {.raises: [].} =
+  ## Encode a caller-supplied node, such as a fixed endpoint, for the Sphinx
+  ## header. This applies no address policy and reads no pool record.
+  let addrBytes = ?mix_multiaddr.multiAddrToBytes(info.peerId, info.multiAddr)
+  ok(MixHop(info: info, addrBytes: addrBytes))
+
 proc get*(
     pool: MixNodePool, peerId: PeerId, now: Moment = Moment.now()
 ): Opt[MixPubInfo] {.raises: [].} =
