@@ -243,6 +243,10 @@ type CoverConf* = object
   ## spam protection's epoch.
   rateFraction*: float = DefaultCoverRateFraction
     ## f, the share of R that cover and its forwarding use.
+  enablePrecomputation*: bool = true
+    ## Whether to pre-build cover packets in batches within each epoch.
+  precomputeBatchSize*: int = 0
+    ## Packets per pre-computation batch (0 = auto: f * R / (1 + L) / 10).
 
 type ConstantRateCoverTraffic* = ref object of CoverTraffic
   ## Emits cover packets at a fixed interval derived from
@@ -291,6 +295,7 @@ proc new*(
   doAssert epochDuration > Duration.default, "epochDuration (P) must be positive"
   doAssert coverRateFraction > 0.0 and coverRateFraction <= 1.0,
     "coverRateFraction (f) must be in (0.0, 1.0]"
+  doAssert precomputeBatchSize >= 0, "precomputeBatchSize must be non-negative"
 
   # Effective cover budget after `cover_rate_fraction` scaling: floor(f * R).
   # Clamped to at least 1 so very small f values don't produce a zero divisor.
@@ -714,6 +719,9 @@ func emissionInterval*(ct: ConstantRateCoverTraffic): Duration =
 
 func precomputeBatchSize*(ct: ConstantRateCoverTraffic): int =
   ct.precomputeBatchSize
+
+func enablePrecomputation*(ct: ConstantRateCoverTraffic): bool =
+  ct.enablePrecomputation
 
 func coverRateFraction*(ct: ConstantRateCoverTraffic): float =
   ct.coverRateFraction

@@ -23,6 +23,11 @@ static:
   doAssert declared(MixKeyRing)
   doAssert declared(acceptanceWindow)
   doAssert declared(setKeyHandler)
+  doAssert declared(CoverConf)
+
+  doAssert compiles(
+    CoverConf(rateFraction: 0.7, enablePrecomputation: true, precomputeBatchSize: 4)
+  )
 
   doAssert compiles do:
     var mix: MixProtocol

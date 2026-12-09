@@ -184,7 +184,7 @@ suite "Cover Traffic - Integration":
     MixMembership(state: MixMembershipState.Ready, rateLimit: rateLimit)
 
   proc coverNode(
-      membership = MixMembership(state: MixMembershipState.Awaiting)
+      membership = MixMembership(state: MixMembershipState.Awaiting), conf = CoverConf()
   ): (MixProtocol, RateLimitSpamProtection) =
     let mixNodeInfo = MixNodeInfo.generateRandomMany(1, rng())[0]
     let switch =
@@ -197,7 +197,7 @@ suite "Cover Traffic - Integration":
       switch,
       spamProtection = Opt.some(SpamProtection(sp)),
       delayStrategy = Opt.some(DelayStrategy(NoSamplingDelayStrategy.new(rng()))),
-      coverConf = Opt.some(CoverConf()),
+      coverConf = Opt.some(conf),
     )
     (node, sp)
 
@@ -229,6 +229,26 @@ suite "Cover Traffic - Integration":
       newNode(Opt.none(SpamProtection))
     expect AssertionDefect:
       newNode(Opt.some(SpamProtection(newRateLimitSpamProtection(100))))
+
+  test "a cover config forwards precomputation settings and refuses negative batch size":
+    let (defaultNode, _) = coverNode(ready(20))
+    let defaultCt = ConstantRateCoverTraffic(defaultNode.coverTraffic.get())
+    check defaultCt.enablePrecomputation
+
+    let (onDemandNode, _) = coverNode(ready(20), CoverConf(enablePrecomputation: false))
+    let onDemandCt = ConstantRateCoverTraffic(onDemandNode.coverTraffic.get())
+    check not onDemandCt.enablePrecomputation
+
+    let (precomputeNode, _) = coverNode(
+      ready(20), CoverConf(enablePrecomputation: true, precomputeBatchSize: 5)
+    )
+    let precomputeCt = ConstantRateCoverTraffic(precomputeNode.coverTraffic.get())
+    check:
+      precomputeCt.enablePrecomputation
+      precomputeCt.precomputeBatchSize == 5
+
+    expect AssertionDefect:
+      discard coverNode(ready(20), CoverConf(precomputeBatchSize: -1))
 
   asyncTest "cover waits for a ready membership and takes R from its rate limit":
     let (node, sp) = coverNode()
@@ -370,6 +390,23 @@ suite "Cover Traffic - Integration":
 
     checkUntilTimeout:
       mix_cover_received.value() > receivedBefore
+
+  asyncTest "cover from a cover config precomputes and emits when enabled":
+    let nodes = await setupMixNodes(
+      5,
+      spamProtectionRateLimit = Opt.some(10),
+      delayStrategy = Opt.some(DelayStrategy(FixedDelayStrategy(delay: 0))),
+      coverConf = Opt.some(
+        CoverConf(rateFraction: 1.0, enablePrecomputation: true, precomputeBatchSize: 2)
+      ),
+    )
+    let precomputedBefore = mix_cover_precomputed.value()
+    let receivedBefore = mix_cover_received.value()
+    startAndDeferStop(nodes)
+
+    checkUntilTimeout:
+      mix_cover_precomputed.value() > precomputedBefore and
+        mix_cover_received.value() > receivedBefore
 
   asyncTest "no cover traffic configured — send works without slot claiming":
     let nodes = await setupMixNodes(5)

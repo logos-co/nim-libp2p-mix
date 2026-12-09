@@ -1976,6 +1976,8 @@ proc followMembership(mixProto: MixProtocol, membership: MixMembership) =
     totalSlots = slots,
     epochDuration = mixProto.spamProtection.get().epochDuration,
     coverRateFraction = conf.rateFraction,
+    enablePrecomputation = conf.enablePrecomputation,
+    precomputeBatchSize = conf.precomputeBatchSize,
     # Spam protection announces the epochs; an own timer would advance them twice.
     useInternalEpochTimer = false,
   )
@@ -2122,6 +2124,8 @@ proc init*(
       "coverConf needs spam protection with a positive epochDuration"
     doAssert conf.rateFraction > 0.0 and conf.rateFraction <= 1.0,
       "CoverConf.rateFraction must be in (0, 1]"
+    doAssert conf.precomputeBatchSize >= 0,
+      "CoverConf.precomputeBatchSize must be non-negative"
   mixProto.cover.conf = coverConf
   if spamProtection.isSome:
     let sp = spamProtection.get()

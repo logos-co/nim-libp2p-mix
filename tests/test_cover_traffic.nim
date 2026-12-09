@@ -220,6 +220,10 @@ suite "ConstantRateCoverTraffic cover_rate_fraction":
     )
     check ctFull.precomputeBatchSize >= ctDefault.precomputeBatchSize
 
+  test "precomputeBatchSize rejects negative values":
+    expect AssertionDefect:
+      discard ConstantRateCoverTraffic.new(totalSlots = 10, precomputeBatchSize = -1)
+
   test "cover_rate_fraction range validation":
     # Valid boundary and interior values
     check ConstantRateCoverTraffic.new(totalSlots = 10, coverRateFraction = 1.0).coverRateFraction ==
