@@ -466,6 +466,7 @@ proc peelLayer(
   let zeroPadding = newSeq[byte]((t + 1) * k)
   let B = aes_ctr(beta_aes_key, beta_iv, beta & zeroPadding)
 
+  # Older writers zeroed the entire padding. Both encodings start with k zeros.
   if B.isZeros((t + 1) * k, (t + 2) * k - 1):
     let hop = Hop.deserialize(B[0 .. AddrSize - 1]).valueOr:
       return err(error)
@@ -487,6 +488,8 @@ proc peelLayer(
           status: Reply, id: B.extractSurbId(), delta_prime: delta_prime
         )
       )
+    else:
+      return err("final hop is neither a forward exit nor a reply")
   else:
     # Extract routing information from B
     let routingInfo = RoutingInfo.deserialize(B).valueOr:
