@@ -11,6 +11,7 @@ import
 import libp2p/[connmanager, muxers/muxer, peeraddrpolicy, stream/connection]
 import libp2p_mix
 import libp2p_mix/mix_protocol
+import libp2p_mix/spam_protection
 import libp2p_mix/curve25519
 import libp2p_mix/delay_strategy
 import libp2p_mix/mix_metrics
@@ -43,6 +44,7 @@ proc setupMixNode[T: MixProtocol](
     delayStrategy: Opt[DelayStrategy] = Opt.none(DelayStrategy),
     hopBackoff: Duration = DefaultHopBackoff,
     hopAddressPolicy: PeerAddressPolicy = defaultAddressPolicy,
+    coverConf = Opt.none(CoverConf),
 ): T =
   let spamProtection =
     if spamProtectionRateLimit.isSome():
@@ -51,6 +53,16 @@ proc setupMixNode[T: MixProtocol](
       )
     else:
       Opt.none(SpamProtection)
+  if coverConf.isSome:
+    # Cover runs on a ready membership with R from the rate limit, at 1 s epochs.
+    let sp = spamProtection.get()
+    sp.epochDuration = 1.seconds
+    sp.setMembership(
+      MixMembership(
+        state: MixMembershipState.Ready,
+        rateLimit: uint64(spamProtectionRateLimit.get()),
+      )
+    )
   let actualDelayStrategy = delayStrategy.valueOr:
     if spamProtectionRateLimit.isSome():
       DelayStrategy(SpamProtectionDelayStrategy.new(DefaultMeanDelay, rng()))
@@ -64,6 +76,7 @@ proc setupMixNode[T: MixProtocol](
     delayStrategy = Opt.some(actualDelayStrategy),
     hopBackoff = hopBackoff,
     hopAddressPolicy = hopAddressPolicy,
+    coverConf = coverConf,
   )
 
   if destReadBehavior.isSome():
@@ -80,6 +93,7 @@ proc setupMixNodes*(
     delayStrategy = Opt.none(DelayStrategy),
     hopBackoff: Duration = DefaultHopBackoff,
     hopAddressPolicy: PeerAddressPolicy = defaultAddressPolicy,
+    coverConf = Opt.none(CoverConf),
 ): Future[seq[MixProtocol]] {.async.} =
   var nodes: seq[MixProtocol] = @[]
   let nodeInfos = MixNodeInfo.generateRandomMany(numNodes, rng())
@@ -88,7 +102,7 @@ proc setupMixNodes*(
       createSwitch(mixNodeInfo.multiAddr, Opt.some(mixNodeInfo.libp2pPrivKey))
     let mixNode = setupMixNode[MixProtocol](
       mixNodeInfo, switch, destReadBehavior, spamProtectionRateLimit, delayStrategy,
-      hopBackoff, hopAddressPolicy,
+      hopBackoff, hopAddressPolicy, coverConf,
     )
     mixNode.nodePool.add(nodeInfos.includeAllExcept(mixNodeInfo))
     nodes.add(mixNode)

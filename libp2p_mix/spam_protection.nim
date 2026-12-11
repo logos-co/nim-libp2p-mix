@@ -20,12 +20,29 @@ type
       ## Only meaningful to the concrete implementation.
       ## Mix can give it back with `reclaimProofToken`.
 
+  MixMembershipState* {.pure.} = enum
+    ## Whether this node can generate proofs, and so act as a mix node.
+    Awaiting ## No usable membership yet. Spam protection starts here.
+    Ready ## Proofs can be generated, up to `rateLimit` per epoch.
+    Unusable
+      ## Registration failed, or the membership expired, was erased or was slashed.
+
+  MixMembership* = object
+    state*: MixMembershipState
+    rateLimit*: uint64 ## Proofs per epoch; positive when `Ready`.
+
+  MembershipChangeCallback* = proc(membership: MixMembership) {.gcsafe, raises: [].}
+
   SpamProtection* = ref object of RootObj
     ## Abstract interface that spam protection mechanisms must implement
     ## to integrate with the Mix Protocol.
     ## Uses per-hop proof generation architecture.
     proofSize*: int
+    epochDuration*: Duration
+      ## Length of the epochs it announces; cover traffic paces itself by it.
     epochChangeCallbacks: seq[EpochChangeCallback]
+    currentMembership: MixMembership
+    membershipChangeCallbacks: seq[MembershipChangeCallback]
 
 method generateProof*(
     self: SpamProtection, bindingData: seq[byte]
@@ -123,6 +140,26 @@ proc notifyEpochChange*(self: SpamProtection, epoch: uint64) {.raises: [].} =
   ## Fire all registered epoch change callbacks.
   for cb in self.epochChangeCallbacks:
     cb(epoch)
+
+func membership*(self: SpamProtection): MixMembership =
+  self.currentMembership
+
+proc registerOnMembershipChange*(
+    self: SpamProtection, cb: MembershipChangeCallback
+) {.raises: [].} =
+  self.membershipChangeCallbacks.add(cb)
+
+proc setMembership*(self: SpamProtection, membership: MixMembership) {.raises: [].} =
+  ## Records this node's membership and, when it changed, tells the callbacks.
+  doAssert membership.state != MixMembershipState.Ready or membership.rateLimit > 0,
+    "a Ready membership needs a rate limit"
+  if membership == self.currentMembership:
+    return
+  self.currentMembership = membership
+  # A copy: a callback may register another.
+  let callbacks = self.membershipChangeCallbacks
+  for cb in callbacks:
+    cb(membership)
 
 # Note: To disable spam protection, pass nil as the spamProtection parameter
 # when initializing MixProtocol. No no-op implementation is needed.
