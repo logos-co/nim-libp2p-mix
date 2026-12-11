@@ -6,6 +6,7 @@
 import std/[sets, tables, sequtils]
 import chronos, results
 import libp2p/[multiaddress, peerstore, peerid]
+import libp2p/stream/lpstream
 import libp2p/crypto/secp
 import libp2p_mix
 import libp2p_mix/[serialization, tag_manager, surb_store, mix_protocol, multiaddr]
@@ -921,6 +922,26 @@ suite "Mix path selection integration":
       "cover selector path length does not match cover configuration"
     check mix.coverPathSelector == shared
     check mismatch.requests.len == 0
+
+  test "a connection selects its paths with the selector it was opened with":
+    let destination = MixDestination.exitNode(nodes[3].peerId)
+    let normal = RecordingSelector(nodePool: mix.nodePool)
+    mix.setDefaultPathSelector(normal).expect("set default selector")
+
+    let chosen = mix.toConnection(destination, "/test/1.0.0", selector = session).get()
+    expect LPStreamError:
+      waitFor chosen.write(@[1.byte])
+    check session.requests.len == 1
+    check session.requests[0].purpose == PathPurpose.Forward
+    check normal.requests.len == 0
+
+    # Without a selector the connection follows the default.
+    let plain = mix.toConnection(destination, "/test/1.0.0").get()
+    expect LPStreamError:
+      waitFor plain.write(@[1.byte])
+    check normal.requests.len == 1
+    check session.requests.len == 1
+    check shared.requests.len == 0
 
   test "omitted selectors reuse the normal default while explicit choices override it":
     let normal = RecordingSelector(nodePool: mix.nodePool, length: 4)
