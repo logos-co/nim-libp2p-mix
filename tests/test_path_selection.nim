@@ -916,12 +916,13 @@ suite "Mix path selection integration":
     check cover.purpose == PathPurpose.Cover
     check cover.endpoint == Opt.some(nodes[0])
     check cover.excluded.len == 0
-    # A custom selector must match the cover configuration (three by default).
-    let mismatch = RecordingSelector(nodePool: mix.nodePool, length: 4)
-    check mix.setCoverPathSelector(mismatch).error ==
-      "cover selector path length does not match cover configuration"
-    check mix.coverPathSelector == shared
-    check mismatch.requests.len == 0
+    # A cover selector may have another length than the cover schedule assumes.
+    let longer = RecordingSelector(nodePool: mix.nodePool, length: 4)
+    mix.setCoverPathSelector(longer).expect("set cover selector")
+    check mix.coverPathSelector == longer
+    check (waitFor mix.buildCoverPacket(0)).error == "test selector invoked"
+    check longer.requests.len == 1
+    check shared.requests.len == 1
 
   test "a connection selects its paths with the selector it was opened with":
     let destination = MixDestination.exitNode(nodes[3].peerId)
@@ -1155,7 +1156,7 @@ suite "Session paths with key rotation":
           packet = SphinxPacket.deserialize(processed.serializedSphinxPacket).get()
 
 suite "Configured cover paths":
-  test "cover configuration builds loops of the configured length and rejects mismatched selectors":
+  test "cover configuration builds loops of the configured length and accepts other selectors":
     for length in MinPathLength .. MaxPathLength:
       let infos = MixNodeInfo.generateRandomMany(length, rng())
       let ct = ConstantRateCoverTraffic.new(pathLength = length)
@@ -1191,16 +1192,13 @@ suite "Configured cover paths":
           peer = bytesToMultiAddr(processed.nextHop.get()).get()[0]
           packet = SphinxPacket.deserialize(processed.serializedSphinxPacket).get()
 
-      # Do not silently change scheduling if the shared selector is replaced.
-      let mismatch = RecordingSelector(
-        nodePool: mix.nodePool,
-        length: (if length == DefaultPathLength: 4 else: DefaultPathLength),
-      )
-      let configured = mix.coverPathSelector
-      check mix.setCoverPathSelector(mismatch).error ==
-        "cover selector path length does not match cover configuration"
-      check mix.coverPathSelector == configured
-      check mismatch.requests.len == 0
+      # A replacement selector decides the loop length, whatever the strategy
+      # was configured with. The pool here only has relays for shorter loops.
+      if length > MinPathLength:
+        let shorter = RandomPathSelector.new(mix.nodePool, rng(), MinPathLength)
+        mix.setCoverPathSelector(shorter).expect("set cover selector")
+        check mix.coverPathSelector == shorter
+        check (waitFor mix.buildCoverPacket(0)).get().packet.len == PacketSize
 
   test "a session selector of the configured length can build cover loops":
     let infos = MixNodeInfo.generateRandomMany(4, rng())

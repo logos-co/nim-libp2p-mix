@@ -145,13 +145,6 @@ func coverPathSelector*(mixProto: MixProtocol): PathSelector =
   ## The selector for cover packets.
   mixProto.coverSelector
 
-proc coverPathLength(mixProto: MixProtocol): int =
-  ## The loop length of the configured cover strategy, or the default without one.
-  if mixProto.coverTraffic.isSome:
-    mixProto.coverTraffic.get().pathLength
-  else:
-    DefaultPathLength
-
 proc setDefaultPathSelector*(
     mixProto: MixProtocol, selector: PathSelector
 ): Result[void, string] =
@@ -165,13 +158,15 @@ proc setDefaultPathSelector*(
 proc setCoverPathSelector*(
     mixProto: MixProtocol, selector: PathSelector
 ): Result[void, string] =
-  ## Replace the selector for cover packets. Its length must match the cover
-  ## strategy's configured length, so the emission schedule stays valid. A
-  ## session selector then routes cover through its retained sets.
+  ## Replace the selector for cover packets. Cover loops then have the
+  ## selector's length, and a session selector routes them through its retained
+  ## sets.
+  ##
+  ## The cover strategy keeps the emission rate of its own configured length. A
+  ## longer selector therefore uses more forwarding slots across the network
+  ## than that rate assumes.
   if selector.isNil:
     return err("path selector must not be nil")
-  if selector.pathLength != mixProto.coverPathLength():
-    return err("cover selector path length does not match cover configuration")
   mixProto.coverSelector = selector
   ok()
 
@@ -1754,11 +1749,7 @@ proc buildCoverPacket*(
   ## Build a cover Sphinx packet with a loop path (self = exit node),
   ## random payload. Use coverPathSelector so a future strategy can apply
   ## pool eligibility/liveness policy without changing this builder.
-  let pathLength = mixProto.coverPathLength()
-  ?validatePathLength(pathLength)
-  # The setter checks this too, but the cover strategy can be replaced later.
-  if not mixProto.coverSelector.isNil and mixProto.coverSelector.pathLength != pathLength:
-    return err("cover selector path length does not match cover configuration")
+  ## The loop has the cover selector's length.
   let request = ?mixProto.pathRequest(PathPurpose.Cover)
   let path = ?mixProto.selectPathFor(mixProto.coverSelector, request, "Cover")
   let (publicKeys, delays, hops) = mixProto.preparePath(path)
