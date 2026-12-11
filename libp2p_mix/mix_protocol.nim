@@ -166,7 +166,8 @@ proc setCoverPathSelector*(
     mixProto: MixProtocol, selector: PathSelector
 ): Result[void, string] =
   ## Replace the selector for cover packets. Its length must match the cover
-  ## strategy's configured length, so the emission schedule stays valid.
+  ## strategy's configured length, so the emission schedule stays valid. A
+  ## session selector then routes cover through its retained sets.
   if selector.isNil:
     return err("path selector must not be nil")
   if selector.pathLength != mixProto.coverPathLength():
@@ -1023,35 +1024,37 @@ type SurbBuild* = object
     ## the oldest record of the other hops on the SURB's return path (Mix Key
     ## Rotation spec §7), none without a key ring
 
-proc pathConstraints(
+proc pathRequest(
     mixProto: MixProtocol,
     purpose: PathPurpose,
-    pathLength: int,
     destination: PeerId = PeerId(),
     exitPeerId: PeerId = PeerId(),
     fixedExit: Opt[MixPubInfo] = Opt.none(MixPubInfo),
-): Result[PathConstraints, string] =
-  ## Translate packet purpose, endpoints and local dial backoff into constraints.
-  var constraints: PathConstraints
+): Result[PathRequest, string] =
+  ## Translate packet purpose, endpoints and local dial backoff into a request.
+  var request = PathRequest(purpose: purpose)
   case purpose
   of PathPurpose.Forward:
-    if fixedExit.isSome:
-      constraints.fixedHops[pathLength - 1] = fixedExit.get()
-    constraints.excludeNodes(pathLength, [destination])
+    request.endpoint = fixedExit
+    request.excluded.incl(destination)
   of PathPurpose.Surb:
-    constraints.fixedHops[pathLength - 1] = ?mixProto.localMixPubInfo()
-    constraints.excludeNodes(pathLength, [destination, exitPeerId])
+    request.endpoint = Opt.some(?mixProto.localMixPubInfo())
+    request.excluded.incl(destination)
+    request.excluded.incl(exitPeerId)
   of PathPurpose.Cover:
-    constraints.fixedHops[pathLength - 1] = ?mixProto.localMixPubInfo()
-  constraints.excludeNodes(pathLength, [mixProto.mixNodeInfo.peerId])
+    request.endpoint = Opt.some(?mixProto.localMixPubInfo())
+  request.excluded.incl(mixProto.mixNodeInfo.peerId)
+  # The endpoint has its own position; the exclusions are for the relays.
+  if request.endpoint.isSome:
+    request.excluded.excl(request.endpoint.get().peerId)
   if purpose in {PathPurpose.Forward, PathPurpose.Cover}:
     # A peer waiting out a failed dial is not the first hop. Only the first
     # hop is filtered: it is the one hop this node both selects and dials.
     let now = Moment.now()
     for peerId, until in mixProto.backedOffUntil:
       if now < until:
-        constraints.excludeNodesAt(0, [peerId])
-  ok(constraints)
+        request.excludedFirstHop.incl(peerId)
+  ok(request)
 
 proc selectPathFor(
     mixProto: MixProtocol, selector: PathSelector, request: PathRequest, origin: string
@@ -1100,11 +1103,7 @@ method buildSurb*(
     return err("missing selector or pool")
   let pathLength = activeSelector.pathLength
   ?validatePathLength(pathLength)
-  let request = PathRequest(
-    purpose: PathPurpose.Surb,
-    constraints:
-      ?mixProto.pathConstraints(PathPurpose.Surb, pathLength, destPeerId, exitPeerId),
-  )
+  let request = ?mixProto.pathRequest(PathPurpose.Surb, destPeerId, exitPeerId)
   let path = ?mixProto.selectPathFor(activeSelector, request, "Entry/SURB")
   let (publicKeys, delays, hops) = mixProto.preparePath(path)
   let pathPeerIds = path[0 ..< path.high].mapIt(it.info.peerId)
@@ -1443,11 +1442,8 @@ proc sendLocal(
       Opt.some(mixHop.info)
     else:
       Opt.none(MixPubInfo)
-  let request = PathRequest(
-    purpose: PathPurpose.Forward,
-    constraints: ?mixProto.pathConstraints(
-      PathPurpose.Forward, pathLength, destination.peerId, fixedExit = fixedExit
-    ),
+  let request = ?mixProto.pathRequest(
+    PathPurpose.Forward, destination.peerId, fixedExit = fixedExit
   )
   let path = ?mixProto.selectPathFor(activeSelector, request, "Entry")
   let (publicKeys, delays, hop) = mixProto.preparePath(path)
@@ -1763,10 +1759,7 @@ proc buildCoverPacket*(
   # The setter checks this too, but the cover strategy can be replaced later.
   if not mixProto.coverSelector.isNil and mixProto.coverSelector.pathLength != pathLength:
     return err("cover selector path length does not match cover configuration")
-  let request = PathRequest(
-    purpose: PathPurpose.Cover,
-    constraints: ?mixProto.pathConstraints(PathPurpose.Cover, pathLength),
-  )
+  let request = ?mixProto.pathRequest(PathPurpose.Cover)
   let path = ?mixProto.selectPathFor(mixProto.coverSelector, request, "Cover")
   let (publicKeys, delays, hops) = mixProto.preparePath(path)
   let recordsStaleAt =

@@ -3,7 +3,7 @@
 
 ## Session candidate identities and path selection relative to the initiator.
 
-import std/[sets, tables, algorithm]
+import std/[sets, sequtils, algorithm]
 import results
 import libp2p/peerid
 import libp2p/crypto/rng
@@ -13,8 +13,8 @@ type SessionSelectorParams* = object
   ## All fields are required; these parameters are copied at construction.
   pathLength*: int
   hopCount*: int
-    ## Number of session candidate sets, at most pathLength - 1. Caller-fixed
-    ## hops are separate.
+    ## Number of session candidate sets, at most pathLength - 1, which leaves
+    ## a position for a request's endpoint.
   candidatesPerHop*: int
 
 type SessionProfile* {.pure.} = enum
@@ -87,7 +87,7 @@ type
   SessionPathState = object
     ## Hops are ordered from the initiator outward and stay fixed for the
     ## session. Relay hops beyond the list draw from the pool without
-    ## session exclusions. Caller-fixed hops are separate.
+    ## session exclusions. A request's endpoint is separate.
     hops: seq[SessionHopState]
 
 proc sampleSet(
@@ -116,8 +116,8 @@ proc init(
     pathLength: int,
 ): Result[T, string] =
   ## Validate the hop descriptions, then draw sampled sets once. Retained sets
-  ## are disjoint. Current metadata and request constraints are checked during
-  ## path selection.
+  ## are disjoint. Current metadata and the request's exclusions are checked
+  ## during path selection.
   # send and createSurb fix one endpoint, leaving pathLength - 1 relay hops.
   if hops.len < 1 or hops.len > pathLength - 1:
     return err("unsupported session hop count")
@@ -190,7 +190,7 @@ func excludedAt(
 ): HashSet[PeerId] =
   ## Combine the request's exclusions for this packet position with the
   ## session's exclusions for the hop placed there.
-  result = request.constraints.excludedNodeIds.getOrDefault(position)
+  result = request.excludedAt(position)
   if index < state.hops.len:
     result.incl(state.hops[index].excluded)
 
@@ -287,22 +287,16 @@ method samplePath*(
     selector: SessionPathSelector, request: PathRequest
 ): Result[MixPath, PathSelectionError] {.gcsafe, raises: [].} =
   ## selectPath validates the request and the completed path around this method.
-  if request.purpose == PathPurpose.Cover:
-    return err(invalidRequest("session selector does not support cover paths"))
   if selector.rng.isNil:
     return err(invalidSelector("missing CSPRNG"))
   if selector.state.hops.len == 0:
     return err(invalidSelector("empty session path state"))
 
-  var (path, reservedIds) = ?prepareFixedHops(request, selector.pathLength)
-  var positions: seq[int]
-  for position in 0 ..< path.len:
-    if not request.constraints.fixedHops.hasKey(position):
-      positions.add(position)
+  var (path, reservedIds) = ?placeEndpoint(request, selector.pathLength)
+  # Session hops are counted from the initiator, which is where forward and
+  # cover paths start and where a SURB path ends.
+  var positions = toSeq(0 ..< request.relayCount(selector.pathLength))
   let sessionHops = selector.state.hops.len
-  if positions.len < sessionHops:
-    return
-      err(invalidRequest("not enough unfilled positions for session candidate sets"))
   if request.purpose == PathPurpose.Surb:
     positions.reverse()
 

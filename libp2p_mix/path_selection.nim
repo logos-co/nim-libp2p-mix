@@ -4,7 +4,7 @@
 ## Shared requests and validation for path selection strategies, independent
 ## of packet construction and transport sessions.
 
-import std/[sets, tables]
+import std/sets
 import results
 import libp2p/[peerid, multiaddress]
 import libp2p/crypto/secp
@@ -17,24 +17,24 @@ type
     Surb
     Cover
 
-  PathConstraints* = object
-    excludedNodeIds*: Table[int, HashSet[PeerId]]
-      ## Identities forbidden at each zero-based position in packet traversal order.
-    fixedHops*: Table[int, MixPubInfo]
-      ## Zero-based positions in packet traversal order. Explicit endpoints
-      ## need not belong to the relay pool.
-
   PathRequest* = object
+    ## What Mix asks of a selector for one packet. The selector fills every
+    ## position the endpoint does not take.
     purpose*: PathPurpose
-      ## Context for the strategy; callers supply purpose-specific constraints.
-    constraints*: PathConstraints
+      ## Forward and cover paths start at the initiator; a SURB path ends there.
+    endpoint*: Opt[MixPubInfo]
+      ## Fixed final hop: the destination as exit, or this node on a reply or
+      ## cover path. It need not belong to the relay pool.
+    excluded*: HashSet[PeerId] ## Identities never used as a relay on this path.
+    excludedFirstHop*: HashSet[PeerId]
+      ## Identities not used as the first hop, the one the initiator dials.
 
   MixPath* = seq[MixHop]
     ## Each node carries its address already encoded for the Sphinx header.
 
   PathSelectionErrorKind* {.pure.} = enum
     PoolShortage ## Not enough usable nodes to fill a position.
-    InvalidRequest ## Bad constraints, or a request this selector cannot serve.
+    InvalidRequest ## A malformed request, or one this selector cannot serve.
     InvalidSelector
       ## Missing selector, pool or CSPRNG, an unsupported length, or a result
       ## that breaks the request.
@@ -78,19 +78,19 @@ func validatePathLength*(pathLength: int): Result[void, string] =
     return err("unsupported path length")
   ok()
 
-proc excludeNodesAt*(
-    constraints: var PathConstraints, position: int, ids: openArray[PeerId]
-) =
-  for id in ids:
-    constraints.excludedNodeIds.mgetOrPut(position, initHashSet[PeerId]()).incl(id)
+func relayCount*(request: PathRequest, pathLength: int): int =
+  ## Positions the selector fills: all of them, or all but the endpoint.
+  if request.endpoint.isSome:
+    pathLength - 1
+  else:
+    pathLength
 
-proc excludeNodes*(
-    constraints: var PathConstraints, pathLength: int, ids: openArray[PeerId]
-) =
-  ## Set fixed hops first; these exclusions apply to all sampled positions.
-  for position in 0 ..< pathLength:
-    if not constraints.fixedHops.hasKey(position):
-      constraints.excludeNodesAt(position, ids)
+func excludedAt*(request: PathRequest, position: int): HashSet[PeerId] =
+  ## Identities the request forbids at a zero-based relay position.
+  if position == 0 and request.excludedFirstHop.len > 0:
+    request.excluded + request.excludedFirstHop
+  else:
+    request.excluded
 
 proc hasRoutingInfo(info: MixPubInfo): bool =
   info.mixPubKey != default(FieldElement) and
@@ -100,33 +100,28 @@ proc validatePathRequest*(
     request: PathRequest, pathLength: int
 ): Result[void, PathSelectionError] =
   ## Validate before selecting any nodes. This checks request structure and
-  ## fixed-hop encoding requirements against the selector-provided length,
-  ## not liveness or reputation eligibility.
+  ## the endpoint's encoding requirements against the selector-provided
+  ## length, not liveness or reputation eligibility.
   validatePathLength(pathLength).isOkOr:
     return err(invalidSelector(error))
 
-  for position in request.constraints.excludedNodeIds.keys:
-    if position < 0 or position >= pathLength:
-      return err(invalidRequest("excluded hop index outside path"))
-
-  var fixedIds: HashSet[PeerId]
-  for position, info in request.constraints.fixedHops:
-    if position < 0 or position >= pathLength:
-      return err(invalidRequest("fixed hop index outside path"))
-    if info.peerId in fixedIds:
-      return err(invalidRequest("duplicate fixed hop identity"))
-    if not hasRoutingInfo(info):
-      return err(invalidRequest("unusable fixed hop"))
-    if info.peerId in request.constraints.excludedNodeIds.getOrDefault(position):
-      return err(invalidRequest("fixed hop is excluded at its position"))
-    fixedIds.incl(info.peerId)
+  if request.endpoint.isNone:
+    # Reply and cover paths always end at the node that builds them.
+    if request.purpose != PathPurpose.Forward:
+      return err(invalidRequest("reply and cover paths need an endpoint"))
+    return ok()
+  let endpoint = request.endpoint.get()
+  if not hasRoutingInfo(endpoint):
+    return err(invalidRequest("unusable endpoint"))
+  if endpoint.peerId in request.excluded:
+    return err(invalidRequest("endpoint is excluded"))
   ok()
 
 method samplePath*(
     selector: PathSelector, request: PathRequest
 ): Result[MixPath, PathSelectionError] {.base, gcsafe, raises: [].} =
   ## Here is where the path selection strategy does its job:
-  ## - Apply path request constraints
+  ## - Apply the request's endpoint and exclusions
   ## - Fill-in the rest of the mix nodes in the path based on the strategy and the current pool state
   ## - return an error if it is not possible to fulfil the request
   ## The request is not validated here.
@@ -169,19 +164,20 @@ proc new*(
     sampleFrom: Opt.some(distinctIds(sampleFrom)),
   )
 
-proc prepareFixedHops*(
+proc placeEndpoint*(
     request: PathRequest, pathLength: int
 ): Result[tuple[path: MixPath, reservedIds: HashSet[PeerId]], PathSelectionError] =
   ## The request has already been validated by selectPath.
-  ## Encode and place every fixed hop, and reserve every fixed identity
-  ## before sampling any unfilled position.
+  ## Start a path of the selector's length with the endpoint, if any, encoded
+  ## in the last position and its identity reserved before any sampling.
   var
     path = newSeq[MixHop](pathLength)
     reservedIds: HashSet[PeerId]
-  for position, info in request.constraints.fixedHops:
-    path[position] = info.toMixHop().valueOr:
-      return err(invalidRequest("unusable fixed hop"))
-    reservedIds.incl(info.peerId)
+  if request.endpoint.isSome:
+    let endpoint = request.endpoint.get()
+    path[^1] = endpoint.toMixHop().valueOr:
+      return err(invalidRequest("unusable endpoint"))
+    reservedIds.incl(endpoint.peerId)
   ok((path, reservedIds))
 
 proc drawPoolNode*(
@@ -219,23 +215,17 @@ method samplePath*(
     return err(invalidSelector("missing CSPRNG"))
 
   let pathLength = selector.pathLength
-  var (path, reservedIds) = ?prepareFixedHops(request, pathLength)
-  if request.constraints.fixedHops.len == path.len:
-    return ok(path)
+  var (path, reservedIds) = ?placeEndpoint(request, pathLength)
   # The draw consumes IDs, so work on a copy for this request.
   var candidateIds =
     if selector.sampleFrom.isSome:
       selector.sampleFrom.get()
     else:
       selector.nodePool.peerIds()
-  for position in 0 ..< path.len:
-    if not request.constraints.fixedHops.hasKey(position):
-      path[position] = ?selector.nodePool.drawPoolNode(
-        selector.rng,
-        candidateIds,
-        reservedIds,
-        request.constraints.excludedNodeIds.getOrDefault(position),
-      )
+  for position in 0 ..< request.relayCount(pathLength):
+    path[position] = ?selector.nodePool.drawPoolNode(
+      selector.rng, candidateIds, reservedIds, request.excludedAt(position)
+    )
   ok(path)
 
 proc selectPath*(
@@ -252,14 +242,16 @@ proc selectPath*(
   if path.len != pathLength:
     return err(invalidSelector("selector returned wrong path length"))
   var used: HashSet[PeerId]
+  let relays = request.relayCount(pathLength)
   for position, hop in path:
     let peerId = hop.info.peerId
     if peerId in used:
       return err(invalidSelector("selector repeated a node"))
     used.incl(peerId)
-    if request.constraints.fixedHops.hasKey(position):
-      if hop.info != request.constraints.fixedHops.getOrDefault(position):
-        return err(invalidSelector("selector changed a fixed hop"))
-    elif peerId in request.constraints.excludedNodeIds.getOrDefault(position):
+    if position >= relays:
+      if hop.info != request.endpoint.get():
+        return err(invalidSelector("selector changed the endpoint"))
+    elif peerId in request.excluded or
+        (position == 0 and peerId in request.excludedFirstHop):
       return err(invalidSelector("selector returned an excluded node"))
   ok(path)

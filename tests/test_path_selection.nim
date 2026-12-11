@@ -25,25 +25,26 @@ suite "Path request validation":
     request = PathRequest(purpose: PathPurpose.Forward)
     pathLength = DefaultPathLength
 
-  test "all purposes accept supported lengths with no fixed hops":
-    for purpose in PathPurpose:
-      for length in MinPathLength .. MaxPathLength:
-        request.purpose = purpose
-        pathLength = length
-        check request.validatePathRequest(pathLength).isOk
-
-  test "fixed hops may also be excluded from sampling":
-    for purpose in PathPurpose:
-      request.purpose = purpose
-      request.constraints.fixedHops[pathLength - 1] = nodes[0]
-      request.constraints.excludeNodes(DefaultPathLength, [nodes[0].peerId])
+  test "forward requests need no endpoint at any supported length":
+    for length in MinPathLength .. MaxPathLength:
+      pathLength = length
       check request.validatePathRequest(pathLength).isOk
 
-  test "every position may be fixed when identities are distinct":
-    pathLength = MaxPathLength
-    for position, node in nodes:
-      request.constraints.fixedHops[position] = node
+  test "reply and cover requests need an endpoint":
+    for purpose in [PathPurpose.Surb, PathPurpose.Cover]:
+      request = PathRequest(purpose: purpose)
+      check request.validatePathRequest(pathLength).error.message ==
+        "reply and cover paths need an endpoint"
+      request.endpoint = Opt.some(nodes[0])
+      check request.validatePathRequest(pathLength).isOk
+
+  test "an endpoint cannot be excluded from its own path":
+    request.endpoint = Opt.some(nodes[0])
+    # Only the first hop is filtered here, so this does not conflict.
+    request.excludedFirstHop.incl(nodes[0].peerId)
     check request.validatePathRequest(pathLength).isOk
+    request.excluded.incl(nodes[0].peerId)
+    check request.validatePathRequest(pathLength).error.message == "endpoint is excluded"
 
   test "unsupported selector lengths are rejected":
     for length in [-1, 0, 1, MinPathLength - 1, MaxPathLength + 1]:
@@ -52,48 +53,20 @@ suite "Path request validation":
       require outcome.isErr
       check outcome.error.message == "unsupported path length"
 
-  test "fixed positions must be within the requested path":
-    for position in [-1, pathLength]:
-      request.constraints.fixedHops[position] = nodes[0]
-      let outcome = request.validatePathRequest(pathLength)
-      require outcome.isErr
-      check outcome.error.message == "fixed hop index outside path"
-      request.constraints.fixedHops.clear()
-
-  test "positional exclusions reject invalid indices and conflicting fixed hops":
-    for position in [-1, pathLength]:
-      request.constraints.excludeNodesAt(position, [nodes[0].peerId])
-      check request.validatePathRequest(pathLength).error.message ==
-        "excluded hop index outside path"
-      request.constraints.excludedNodeIds.clear()
-    request.constraints.fixedHops[0] = nodes[0]
-    request.constraints.excludeNodesAt(0, [nodes[0].peerId])
-    check request.validatePathRequest(pathLength).error.message ==
-      "fixed hop is excluded at its position"
-
-  test "fixed hops cannot repeat an identity even with different metadata":
-    var duplicate = nodes[0]
-    duplicate.multiAddr = nodes[1].multiAddr
-    request.constraints.fixedHops[0] = nodes[0]
-    request.constraints.fixedHops[1] = duplicate
-    let outcome = request.validatePathRequest(pathLength)
-    require outcome.isErr
-    check outcome.error.message == "duplicate fixed hop identity"
-
-  test "fixed hops need a mix key and an encodable address":
+  test "an endpoint needs a mix key and an encodable address":
     var invalid = nodes[0]
     invalid.mixPubKey = default(typeof(invalid.mixPubKey))
-    request.constraints.fixedHops[0] = invalid
+    request.endpoint = Opt.some(invalid)
     let missingKey = request.validatePathRequest(pathLength)
     require missingKey.isErr
-    check missingKey.error.message == "unusable fixed hop"
+    check missingKey.error.message == "unusable endpoint"
 
     invalid = nodes[0]
     invalid.multiAddr = MultiAddress.init("/ip6/::1/tcp/4242").get()
-    request.constraints.fixedHops[0] = invalid
+    request.endpoint = Opt.some(invalid)
     let unsupportedAddress = request.validatePathRequest(pathLength)
     require unsupportedAddress.isErr
-    check unsupportedAddress.error.message == "unusable fixed hop"
+    check unsupportedAddress.error.message == "unusable endpoint"
 
 proc toHops(nodes: seq[MixPubInfo]): MixPath =
   ## Test selectors keep plain node lists; encode them as a strategy would.
@@ -161,7 +134,7 @@ suite "Path selector boundary":
 
   test "selected hops carry the address encoding used for the packet":
     let random = RandomPathSelector.new(pool, rng())
-    request.constraints.fixedHops[2] = nodes[^1]
+    request.endpoint = Opt.some(nodes[^1])
     let hops = random.selectPath(request).get()
     check hops.len == DefaultPathLength
     check hops[^1].info == nodes[^1]
@@ -174,15 +147,15 @@ suite "Path selector boundary":
     check random.selectPath(request).get().infos.len == 4
     check not compiles(random.pathLength = 3)
     check RandomPathSelector.new(pool, rng()).selectPath(request).get().infos.len == 3
-    request.constraints.fixedHops[3] = nodes[3]
-    check random.selectPath(request).get().infos[3] == nodes[3]
-    check selector.selectPath(request).error.message == "fixed hop index outside path"
-    check selector.calls == 0
+    # The endpoint takes the last position of whatever length the selector has.
+    request.endpoint = Opt.some(nodes[^1])
+    check random.selectPath(request).get().infos[3] == nodes[^1]
+    check RandomPathSelector.new(pool, rng()).selectPath(request).get().infos[2] ==
+      nodes[^1]
 
   test "unusable pool entries are skipped without deleting them":
-    request.constraints.fixedHops[2] = nodes[0]
-    request.constraints.excludeNodes(DefaultPathLength, [nodes[0].peerId])
-    request.constraints.excludeNodes(DefaultPathLength, [nodes[1].peerId])
+    request.endpoint = Opt.some(nodes[0])
+    request.excluded.incl(nodes[1].peerId)
     var invalid = nodes[2]
     invalid.mixPubKey = default(typeof(invalid.mixPubKey))
     pool.add(invalid)
@@ -194,19 +167,19 @@ suite "Path selector boundary":
         [nodes[3].peerId, nodes[4].peerId].toHashSet
     check pool.len == MaxPathLength
 
-  test "fixed endpoints can be outside the pool and need no sampled candidates":
-    selector.nodePool = MixNodePool.new(PeerStore.new())
-    for position, node in selector.path:
-      request.constraints.fixedHops[position] = node
+  test "an endpoint can be outside the pool":
+    selector.path[^1] = nodes[^1]
+    request.endpoint = Opt.some(nodes[^1])
     check selector.selectPath(request).get().infos == selector.path
-    check selector.nodePool.len == 0
+    check pool.get(nodes[^1].peerId).isNone
 
-  test "invalid selector lengths and constraints fail before invoking the strategy":
+  test "invalid selector lengths and requests fail before invoking the strategy":
     selector.length = -1
     check selector.selectPath(request).error.message == "unsupported path length"
     selector.length = DefaultPathLength
-    request.constraints.fixedHops[selector.pathLength] = nodes[0]
-    check selector.selectPath(request).error.message == "fixed hop index outside path"
+    request.endpoint = Opt.some(nodes[0])
+    request.excluded.incl(nodes[0].peerId)
+    check selector.selectPath(request).error.message == "endpoint is excluded"
     check selector.calls == 0
 
   test "wrong lengths, repeated identities and excluded nodes are rejected":
@@ -214,16 +187,16 @@ suite "Path selector boundary":
       selector.path = path
       check selector.selectPath(request).isErr
     selector.path = nodes[0 .. 2]
-    request.constraints.excludeNodes(DefaultPathLength, [nodes[0].peerId])
+    request.excluded.incl(nodes[0].peerId)
     check selector.selectPath(request).isErr
 
-  test "fixed positions and their metadata must be preserved":
-    request.constraints.fixedHops[2] = nodes[^1]
-    check selector.selectPath(request).error.message == "selector changed a fixed hop"
+  test "the endpoint and its metadata must be preserved":
+    request.endpoint = Opt.some(nodes[^1])
+    check selector.selectPath(request).error.message == "selector changed the endpoint"
     selector.path = @[nodes[0], nodes[1], nodes[^1]]
     check selector.selectPath(request).isOk
     selector.path[2].mixPubKey = nodes[2].mixPubKey
-    check selector.selectPath(request).error.message == "selector changed a fixed hop"
+    check selector.selectPath(request).error.message == "selector changed the endpoint"
 
   test "strategies resolve updated metadata through the shared pool reference":
     let resolving = ResolvingPathSelector(
@@ -264,7 +237,7 @@ suite "Path selector boundary":
     selector.failure = "candidate set exhausted"
     check selector.selectPath(request).error.message == selector.failure
 
-suite "Random selector constraint handling":
+suite "Random selector request handling":
   test "a draw reserves only its successful choice across overlapping candidate lists":
     let pool = MixNodePool.new(PeerStore.new())
     let nodes = MixNodeInfo.generateRandomMany(4, rng()).mapIt(it.toMixPubInfo())
@@ -325,8 +298,8 @@ suite "Random selector constraint handling":
       let selector = RandomPathSelector.new(pool, rng(), length, sampleFrom = allowed)
       check selector.pathLength == length
       var request = PathRequest(purpose: PathPurpose.Forward)
-      # The fixed endpoint may be outside the list.
-      request.constraints.fixedHops[length - 1] = nodes[7]
+      # The endpoint may be outside the list.
+      request.endpoint = Opt.some(nodes[7])
       for _ in 0 ..< 20:
         let path = selector.selectPath(request).get().infos
         check path[^1] == nodes[7]
@@ -337,10 +310,10 @@ suite "Random selector constraint handling":
     let tooLong =
       RandomPathSelector.new(pool, rng(), MaxPathLength, sampleFrom = allowed)
     check tooLong.selectPath(request).error.message == "not enough usable mix nodes"
-    # Position exclusions still apply, and excluded nodes stay usable later.
+    # First-hop exclusions still apply, and excluded nodes stay usable later.
     let selector = RandomPathSelector.new(pool, rng(), sampleFrom = ids[0 .. 2])
     var restricted = PathRequest(purpose: PathPurpose.Forward)
-    restricted.constraints.excludeNodesAt(0, [ids[0], ids[1]])
+    restricted.excludedFirstHop = [ids[0], ids[1]].toHashSet
     for _ in 0 ..< 10:
       let path = selector.selectPath(restricted).get().infos
       check path[0] == nodes[2]
@@ -377,44 +350,42 @@ suite "Random selector constraint handling":
       SessionPathSelector.new(pool, rng(), @[@[nodes[0].peerId, nodes[1].peerId]]).get()
     let random = RandomPathSelector.new(pool, rng())
     for selector in [PathSelector(random), PathSelector(session)]:
-      var request = PathRequest(purpose: PathPurpose.Forward)
-      request.constraints.fixedHops[2] = nodes[2]
-      request.constraints.excludeNodesAt(0, [nodes[0].peerId])
+      var request =
+        PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[2]))
+      request.excludedFirstHop.incl(nodes[0].peerId)
       # The blocked first hop remains available at the second position.
       check selector.selectPath(request).get().infos == @[nodes[1], nodes[0], nodes[2]]
-      request.constraints.excludeNodesAt(0, [nodes[1].peerId])
+      request.excludedFirstHop.incl(nodes[1].peerId)
       check selector.selectPath(request).isErr
-      request.constraints.excludedNodeIds[0].excl(nodes[0].peerId)
+      request.excludedFirstHop.excl(nodes[0].peerId)
       check selector.selectPath(request).get().infos == @[nodes[0], nodes[1], nodes[2]]
 
     var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.excludeNodesAt(0, [nodes[0].peerId])
+    request.excludedFirstHop.incl(nodes[0].peerId)
     let custom = SuppliedPathSelector(nodePool: pool, path: nodes)
     check custom.selectPath(request).error.message ==
       "selector returned an excluded node"
 
-  test "fixed identities and exclusions are reserved before sampling":
+  test "the endpoint and exclusions are reserved before sampling":
     let pool = MixNodePool.new(PeerStore.new())
     let nodes = MixNodeInfo.generateRandomMany(6, rng()).mapIt(it.toMixPubInfo())
     pool.add(nodes[0 .. 3])
     var invalid = nodes[5]
     invalid.mixPubKey = default(typeof(invalid.mixPubKey))
     pool.add(invalid)
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[1] = nodes[3]
-    request.constraints.fixedHops[3] = nodes[4] # Explicit endpoint outside the pool.
-    request.constraints.excludeNodes(4, [nodes[2].peerId])
+    # The endpoint is outside the pool.
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[4]))
+    request.excluded.incl(nodes[2].peerId)
 
     let path = RandomPathSelector
       .new(pool, rng(), pathLength = 4)
       .selectPath(request)
       .get().infos
-    check path[1] == nodes[3]
     check path[3] == nodes[4]
-    check [path[0].peerId, path[2].peerId].toHashSet ==
-      [nodes[0].peerId, nodes[1].peerId].toHashSet
-    check request.constraints.excludedNodeIds.getOrDefault(0) ==
-      [nodes[2].peerId].toHashSet
+    check path[0 .. 2].mapIt(it.peerId).toHashSet ==
+      [nodes[0].peerId, nodes[1].peerId, nodes[3].peerId].toHashSet
+    check request.excluded == [nodes[2].peerId].toHashSet
     check pool.peerIds().toHashSet == [
       nodes[0].peerId,
       nodes[1].peerId,
@@ -428,8 +399,7 @@ suite "Random selector constraint handling":
     let nodes = MixNodeInfo.generateRandomMany(3, rng()).mapIt(it.toMixPubInfo())
     pool.add(nodes[0 .. 1])
     let selector = RandomPathSelector.new(pool, rng())
-    var request = PathRequest(purpose: PathPurpose.Surb)
-    request.constraints.fixedHops[2] = nodes[2]
+    let request = PathRequest(purpose: PathPurpose.Surb, endpoint: Opt.some(nodes[2]))
     check selector.selectPath(request).isOk
 
     require pool.remove(nodes[0].peerId)
@@ -439,9 +409,6 @@ suite "Random selector constraint handling":
     updated.mixPubKey = nodes[2].mixPubKey
     pool.add(updated)
     check updated in selector.selectPath(request).get().infos
-    # With two fixed hops, sampling fills just one remaining position.
-    request.constraints.fixedHops[0] = updated
-    check selector.selectPath(request).get().infos == @[updated, nodes[1], nodes[2]]
 
 suite "Session selector construction":
   var
@@ -460,11 +427,9 @@ suite "Session selector construction":
     supplied[0][0] = nodes[7].peerId
     supplied[1][0].data[0] = supplied[1][0].data[0] xor 1.byte
     supplied[1].setLen(0)
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[2] = nodes[7]
-    request.constraints.excludeNodes(
-      DefaultPathLength, [nodes[1].peerId, nodes[2].peerId]
-    )
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[7]))
+    request.excluded = [nodes[1].peerId, nodes[2].peerId].toHashSet
     check selector.selectPath(request).error.message ==
       "not enough usable mix nodes in session candidate set 0 at path position 0"
     var updated = nodes[3]
@@ -493,14 +458,17 @@ suite "Session selector construction":
     params.pathLength = 4
     params.hopCount = 2
     check selector.pathLength == 3
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[1] = nodes[6]
-    request.constraints.fixedHops[2] = nodes[7]
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[7]))
     let originalIds = nodes[0 .. 2].mapIt(it.peerId).toHashSet
     for node in nodes[0 .. 2]:
-      request.constraints.excludedNodeIds[0] = originalIds
-      request.constraints.excludedNodeIds[0].excl(node.peerId)
-      check selector.selectPath(request).get().infos == @[node, nodes[6], nodes[7]]
+      request.excludedFirstHop = originalIds
+      request.excludedFirstHop.excl(node.peerId)
+      let path = selector.selectPath(request).get().infos
+      check path[0] == node
+      # Only the three usable nodes can fill the pool hop.
+      check path[1].peerId in originalIds
+      check path[2] == nodes[7]
     check pool.len == nodes.len
     check SessionPathSelector.new(
       pool,
@@ -508,7 +476,7 @@ suite "Session selector construction":
       SessionSelectorParams(pathLength: 3, hopCount: 2, candidatesPerHop: 2),
     ).error == "not enough usable mix nodes while filling session candidate set 1"
     pool.add(nodes[3])
-    request.constraints.excludedNodeIds[0] = originalIds
+    request.excludedFirstHop = originalIds
     check selector.selectPath(request).error.message ==
       "not enough usable mix nodes in session candidate set 0 at path position 0"
 
@@ -517,10 +485,13 @@ suite "Session selector construction":
     let selector = SessionPathSelector.new(pool, rng(), valid).get()
     check selector.pathLength == 4
     var request = PathRequest(purpose: PathPurpose.Forward)
-    # No fixed endpoint here: all pool identities can be used during initialization.
+    # No endpoint here: all pool identities can be used during initialization.
     check selector.selectPath(request).get().infos.len == 4
-    request.purpose = PathPurpose.Surb
-    check selector.selectPath(request).get().infos.len == 4
+    # A reply path ends at its builder, which may be one of the candidates.
+    request = PathRequest(purpose: PathPurpose.Surb, endpoint: Opt.some(nodes[0]))
+    let reply = selector.selectPath(request).get().infos
+    check reply.len == 4
+    check reply[^1] == nodes[0]
     check SessionPathSelector.new(nil, rng(), valid).error == "missing mix node pool"
     check SessionPathSelector.new(pool, nil, valid).error == "missing CSPRNG"
     check SessionPathSelector.new(pool, rng(), SessionSelectorParams()).isErr
@@ -562,8 +533,7 @@ suite "Session profiles":
       let selector = SessionPathSelector.new(pool, rng(), params).get()
       check selector.pathLength == length
       for purpose in [PathPurpose.Forward, PathPurpose.Surb]:
-        var request = PathRequest(purpose: purpose)
-        request.constraints.fixedHops[length - 1] = nodes[^1]
+        let request = PathRequest(purpose: purpose, endpoint: Opt.some(nodes[^1]))
         let path = selector.selectPath(request).get().infos
         check path.len == length
         check path[^1] == nodes[^1]
@@ -581,7 +551,7 @@ suite "Session hop descriptions":
     pool = MixNodePool.new(PeerStore.new())
     nodes =
       MixNodeInfo.generateRandomMany(MaxPathLength + 3, rng()).mapIt(it.toMixPubInfo())
-    # The last node is the caller-fixed endpoint and stays outside the pool.
+    # The last node is the endpoint and stays outside the pool.
     pool.add(nodes[0 ..< nodes.high])
     ids = nodes.mapIt(it.peerId)
 
@@ -590,8 +560,8 @@ suite "Session hop descriptions":
     let selector = SessionPathSelector
       .new(pool, rng(), hops = [randomHop(), explicitHop(retained)], pathLength = 5)
       .get()
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[4] = nodes[^1]
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[^1]))
     for _ in 0 ..< 20:
       request.purpose = PathPurpose.Forward
       check selector.selectPath(request).get().infos[1].peerId in retained
@@ -603,24 +573,24 @@ suite "Session hop descriptions":
     # excluded there but remains the retained candidate of the next hop.
     let hops = [randomHop(excluded = ids[1 .. 6]), explicitHop(@[ids[1]])]
     let selector = SessionPathSelector.new(pool, rng(), hops = hops).get()
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[2] = nodes[^1]
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[^1]))
     check selector.selectPath(request).get().infos == @[nodes[0], nodes[1], nodes[^1]]
     request.purpose = PathPurpose.Surb
     check selector.selectPath(request).get().infos == @[nodes[1], nodes[0], nodes[^1]]
     # Request exclusions combine with the session's exclusions for that hop.
     request.purpose = PathPurpose.Forward
-    request.constraints.excludeNodesAt(0, [ids[0]])
+    request.excludedFirstHop.incl(ids[0])
     check selector.selectPath(request).error.message == "not enough usable mix nodes"
-    request.constraints.excludedNodeIds.clear()
+    request.excludedFirstHop.clear()
     check selector.selectPath(request).get().infos == @[nodes[0], nodes[1], nodes[^1]]
 
   test "hops beyond the list draw from the pool without session exclusions":
     let selector = SessionPathSelector
       .new(pool, rng(), hops = [explicitHop(@[ids[0]])], pathLength = 4)
       .get()
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[3] = nodes[^1]
+    let request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[^1]))
     let path = selector.selectPath(request).get().infos
     check path[0] == nodes[0]
     check path[1].peerId in ids[1 .. 6]
@@ -629,8 +599,8 @@ suite "Session hop descriptions":
   test "sampled sets avoid their exclusions and other retained sets":
     let hops = [sampledHop(2, excluded = ids[0 .. 2]), explicitHop(@[ids[3]])]
     let selector = SessionPathSelector.new(pool, rng(), hops = hops).get()
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[2] = nodes[^1]
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[^1]))
     for _ in 0 ..< 30:
       let path = selector.selectPath(request).get().infos
       check path[0].peerId in ids[4 .. 6]
@@ -646,8 +616,8 @@ suite "Session hop descriptions":
     let allowed = ids[0 .. 3] & @[ids[0], ids[^1]]
     let selector =
       SessionPathSelector.new(pool, rng(), params, sampleFrom = allowed).get()
-    var request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[2] = nodes[^1]
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[^1]))
     for _ in 0 ..< 30:
       let path = selector.selectPath(request).get().infos
       check path[0].peerId in ids[0 .. 3]
@@ -697,8 +667,7 @@ suite "Session path selection":
       MixNodeInfo.generateRandomMany(MaxPathLength + 3, rng()).mapIt(it.toMixPubInfo())
     pool.add(nodes[0 ..< nodes.high])
     candidateSets = @[@[nodes[0].peerId], @[nodes[1].peerId]]
-    request = PathRequest(purpose: PathPurpose.Forward)
-    request.constraints.fixedHops[2] = nodes[^1]
+    request = PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[^1]))
 
   test "sets stay nearest the initiator in forward and SURB paths at supported lengths":
     for count in 1 .. 2:
@@ -706,8 +675,6 @@ suite "Session path selection":
       for length in MinPathLength .. MaxPathLength:
         let selector =
           SessionPathSelector.new(pool, rng(), sets, pathLength = length).get()
-        request.constraints.fixedHops.clear()
-        request.constraints.fixedHops[length - 1] = nodes[^1]
         for purpose in [PathPurpose.Forward, PathPurpose.Surb]:
           request.purpose = purpose
           let path = selector.selectPath(request).get().infos
@@ -720,20 +687,28 @@ suite "Session path selection":
                 length - 2 - index
             check path[position] == nodes[index]
 
-  test "fixed hops and exclusions apply before choosing from session sets":
+  test "the endpoint and exclusions apply before choosing from session sets":
     candidateSets =
       @[@[nodes[0].peerId, nodes[2].peerId], @[nodes[1].peerId, nodes[3].peerId]]
     let selector =
       SessionPathSelector.new(pool, rng(), candidateSets, pathLength = 4).get()
-    request.constraints.fixedHops.clear()
-    request.constraints.fixedHops[1] = nodes[0]
-    request.constraints.fixedHops[3] = nodes[^1]
-    request.constraints.excludeNodes(4, [nodes[0].peerId, nodes[1].peerId])
-    check selector.selectPath(request).get().infos ==
-      @[nodes[2], nodes[0], nodes[3], nodes[^1]]
+    request.excluded = [nodes[0].peerId, nodes[1].peerId].toHashSet
+    var path = selector.selectPath(request).get().infos
+    check path[0] == nodes[2]
+    check path[1] == nodes[3]
+    check path[2].peerId notin candidateSets.concat()
+    check path[3] == nodes[^1]
     request.purpose = PathPurpose.Surb
-    check selector.selectPath(request).get().infos ==
-      @[nodes[3], nodes[0], nodes[2], nodes[^1]]
+    path = selector.selectPath(request).get().infos
+    check path[1] == nodes[3]
+    check path[2] == nodes[2]
+    check path[3] == nodes[^1]
+    # An endpoint that belongs to a set leaves that set its other member.
+    request = PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[0]))
+    for _ in 0 ..< 10:
+      path = selector.selectPath(request).get().infos
+      check path[0] == nodes[2]
+      check path[3] == nodes[0]
 
   test "unavailable session candidates fail only the request and recover without replacing sets":
     candidateSets = @[@[nodes[0].peerId, nodes[2].peerId], @[nodes[1].peerId]]
@@ -752,15 +727,13 @@ suite "Session path selection":
     check selector.selectPath(request).get().infos == @[updated, nodes[1], nodes[^1]]
     check pool.len == nodes.len - 1
     # Retry the same selector and candidate sets when request exclusions change.
-    request.constraints.excludeNodes(
-      DefaultPathLength, [nodes[0].peerId, nodes[2].peerId]
-    )
+    request.excluded = [nodes[0].peerId, nodes[2].peerId].toHashSet
     check selector.selectPath(request).error.message ==
       "not enough usable mix nodes in session candidate set 0 at path position 0"
-    request.constraints.excludedNodeIds.clear()
+    request.excluded.clear()
     check selector.selectPath(request).get().infos == @[updated, nodes[1], nodes[^1]]
 
-  test "invalid setup and incompatible requests fail without ending a valid session":
+  test "invalid setup is rejected and a session serves every purpose":
     check SessionPathSelector.new(nil, rng(), candidateSets).isErr
     check SessionPathSelector.new(pool, nil, candidateSets).isErr
     check SessionPathSelector.new(pool, rng(), newSeq[seq[PeerId]]()).isErr
@@ -772,30 +745,25 @@ suite "Session path selection":
     let selector = SessionPathSelector.new(pool, rng(), candidateSets).get()
     check selector.pathLength == DefaultPathLength
     check not compiles(selector.pathLength = 4)
-    request.constraints.fixedHops[0] = nodes[3]
-    check selector.selectPath(request).error.message ==
-      "not enough unfilled positions for session candidate sets"
-    request.constraints.fixedHops.del(0)
-    request.purpose = PathPurpose.Cover
-    check selector.selectPath(request).error.message ==
-      "session selector does not support cover paths"
-    request.purpose = PathPurpose.Forward
-    check selector.selectPath(request).isOk
+    # Cover paths start at the initiator, so they are laid out like forward ones.
+    for purpose in [PathPurpose.Forward, PathPurpose.Cover]:
+      request.purpose = purpose
+      check selector.selectPath(request).get().infos == @[nodes[0], nodes[1], nodes[^1]]
+    request.purpose = PathPurpose.Surb
+    check selector.selectPath(request).get().infos == @[nodes[1], nodes[0], nodes[^1]]
 
   test "shortage for unrestricted random hops does not replace sets or end the session":
     pool = MixNodePool.new(PeerStore.new())
     pool.add(nodes[0 .. 1])
     let selector =
       SessionPathSelector.new(pool, rng(), candidateSets, pathLength = 4).get()
-    request.constraints.fixedHops.clear()
-    request.constraints.fixedHops[3] = nodes[^1]
     check selector.selectPath(request).error.message == "not enough usable mix nodes"
     check pool.len == 2
     pool.add(nodes[2])
     check selector.selectPath(request).get().infos ==
       @[nodes[0], nodes[1], nodes[2], nodes[^1]]
 
-# Save the requests received from Mix so tests can inspect their constraints.
+# Save the requests received from Mix so tests can inspect them.
 # Return a deliberate error to stop execution before network transmission.
 type RecordingSelector = ref object of PathSelector
   requests: seq[PathRequest]
@@ -812,17 +780,6 @@ method samplePath(
   if request.purpose == PathPurpose.Forward and selector.forwardPath.len > 0:
     return ok(selector.forwardPath.toHops())
   err(invalidSelector("test selector invoked"))
-
-proc hasExclusions(request: PathRequest, length: int, ids: openArray[PeerId]): bool =
-  for position in 0 ..< length:
-    let expected =
-      if request.constraints.fixedHops.hasKey(position):
-        initHashSet[PeerId]()
-      else:
-        ids.toHashSet()
-    if request.constraints.excludedNodeIds.getOrDefault(position) != expected:
-      return false
-  true
 
 suite "Mix path selection integration":
   var
@@ -901,8 +858,9 @@ suite "Mix path selection integration":
       for i, destination in [nodes[3], nodes[4]]:
         let request = session.requests[i]
         check request.purpose == PathPurpose.Forward
-        check request.constraints.fixedHops.getOrDefault(length - 1) == destination
-        check request.hasExclusions(length, [nodes[0].peerId, destination.peerId])
+        check request.endpoint == Opt.some(destination)
+        # The destination has its own position; only this node is excluded.
+        check request.excluded == [nodes[0].peerId].toHashSet
     check shared.requests.len == 0
     check mix.coverPathSelector == shared
     check mix.nodePool.get(nodes[4].peerId).isNone
@@ -919,8 +877,9 @@ suite "Mix path selection integration":
       require session.requests.len == 1
       let request = session.requests[0]
       check request.purpose == PathPurpose.Surb
-      check request.constraints.fixedHops.getOrDefault(length - 1) == local
-      check request.hasExclusions(length, [local.peerId, nodes[4].peerId])
+      check request.endpoint == Opt.some(local)
+      check request.excluded == [nodes[4].peerId].toHashSet
+      check request.excludedFirstHop.len == 0
     check shared.requests.len == 0
     check mix.coverPathSelector == shared
 
@@ -954,8 +913,8 @@ suite "Mix path selection integration":
     require shared.requests.len == 1
     let cover = shared.requests[0]
     check cover.purpose == PathPurpose.Cover
-    check cover.constraints.fixedHops.getOrDefault(DefaultPathLength - 1) == nodes[0]
-    check cover.hasExclusions(DefaultPathLength, [nodes[0].peerId])
+    check cover.endpoint == Opt.some(nodes[0])
+    check cover.excluded.len == 0
     # A custom selector must match the cover configuration (three by default).
     let mismatch = RecordingSelector(nodePool: mix.nodePool, length: 4)
     check mix.setCoverPathSelector(mismatch).error ==
@@ -986,11 +945,11 @@ suite "Mix path selection integration":
     ).error == "test selector invoked"
     require normal.requests.len == 4
     for request in normal.requests:
-      check request.constraints.fixedHops.hasKey(3)
+      check request.endpoint.isSome
     check shared.requests.len == 0
     check (waitFor mix.buildCoverPacket(0)).error == "test selector invoked"
     require shared.requests.len == 1
-    check shared.requests[0].constraints.fixedHops.hasKey(2)
+    check shared.requests[0].endpoint == Opt.some(nodes[0])
 
     check (waitFor mix.send(nodes[4], "/test/1.0.0", @[1.byte], selector = session)).error ==
       "test selector invoked"
@@ -1112,14 +1071,12 @@ suite "Mix path selection integration":
       require session.requests.len == 2
       let forward = session.requests[0]
       check forward.purpose == PathPurpose.Forward
-      check forward.constraints.fixedHops.len == 0
-      check forward.hasExclusions(length, [nodes[0].peerId, nodes[4].peerId])
+      check forward.endpoint.isNone
+      check forward.excluded == [nodes[0].peerId, nodes[4].peerId].toHashSet
       let surb = session.requests[1]
       check surb.purpose == PathPurpose.Surb
-      check surb.constraints.fixedHops.getOrDefault(length - 1) == nodes[0]
-      check surb.hasExclusions(
-        length, [nodes[0].peerId, session.forwardPath[^1].peerId, nodes[4].peerId]
-      )
+      check surb.endpoint == Opt.some(nodes[0])
+      check surb.excluded == [session.forwardPath[^1].peerId, nodes[4].peerId].toHashSet
       check mix.surbCredsLen == 0
     check shared.requests.len == 0
 
@@ -1223,6 +1180,23 @@ suite "Configured cover paths":
         "cover selector path length does not match cover configuration"
       check mix.coverPathSelector == configured
       check mismatch.requests.len == 0
+
+  test "a session selector of the configured length can build cover loops":
+    let infos = MixNodeInfo.generateRandomMany(4, rng())
+    let mix = MixProtocol.new(
+      infos[0],
+      createSwitch(infos[0].multiAddr, Opt.some(infos[0].libp2pPrivKey)),
+      tagManager = TagManager.new(autoStart = false),
+      surbStore = SurbStore.new(autoStart = false),
+      coverTraffic = Opt.some(CoverTraffic(ConstantRateCoverTraffic.new())),
+    )
+    mix.nodePool.add(infos[1 ..^ 1].mapIt(it.toMixPubInfo()))
+    let session =
+      SessionPathSelector.new(mix.nodePool, rng(), @[@[infos[1].peerId]]).get()
+    mix.setCoverPathSelector(session).expect("set cover selector")
+    # The retained set sits next to this node, as on a forward path.
+    for _ in 0 ..< 5:
+      check (waitFor mix.buildCoverPacket(0)).get().firstHopPeerId == infos[1].peerId
 
 suite "Session selector round trips":
   asyncTeardown:
