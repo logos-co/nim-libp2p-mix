@@ -168,7 +168,8 @@ proc computeBetaGamma(
     if i == sLen - 1:
       let destBytes = destHop.serialize()
       let delayBytes = delay[i].toBytes()
-      # Only the first k zero bytes identify the final hop.
+      # Only the first k zero bytes identify the final hop. The rest is random,
+      # so the final hop cannot infer the path length from the offset of the filler.
       var padding = newSeq[byte](PaddingLength)
       rng.generate(padding.toOpenArray(k, padding.high))
       let destPadding = destBytes & delayBytes & @id & padding
