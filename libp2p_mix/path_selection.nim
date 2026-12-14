@@ -153,8 +153,8 @@ proc new*(
 ): T =
   ## Draw every sampled hop only from the supplied identities. They are still
   ## resolved through the pool for each path, so unknown or unusable ones are
-  ## skipped. With too few usable
-  ## identities, including an empty list, every request fails.
+  ## skipped. With too few usable identities, including an empty list, every
+  ## request fails.
   doAssert not rng.isNil, "path selection requires a CSPRNG"
   doAssert validatePathLength(pathLength).isOk, "unsupported path length"
   T(

@@ -10,6 +10,7 @@ import libp2p/stream/lpstream
 import libp2p/crypto/secp
 import libp2p_mix
 import libp2p_mix/[serialization, tag_manager, surb_store, mix_protocol, multiaddr]
+import libp2p_mix/[path_selection, pool]
 import libp2p_mix/[cover_traffic, sphinx, key_rotation]
 import ./utils
 import ./tools/[unittest, crypto, lifecycle]

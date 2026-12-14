@@ -9,15 +9,14 @@ import
 import libp2p/stream/connection
 import chronos
 from ./libp2p_mix/serialization import
-  SURB, SURBIdentifier, deserializeSurb, serializeSurb
+  SURB, SURBIdentifier, deserializeSurb, serializeSurb, MinPathLength,
+  DefaultPathLength, MaxPathLength
 from ./libp2p_mix/cover_traffic import CoverConf
 from ./libp2p_mix/sphinx import wipe, ReplyCredential, RawSurbReply, identifier
 
 export toConnection
 export MixProtocolID
 export MixProtocol
-export path_selection
-export session_path_selection
 export MixDelivery
 export MixDeliveryHandler
 export RawSurbReplyDisposition
@@ -74,6 +73,15 @@ export setKeyHandler
 export NoSamplingDelayStrategy
 export ExponentialDelayStrategy
 export SpamProtectionDelayStrategy
+
+# Path selection exports
+export MinPathLength, DefaultPathLength, MaxPathLength
+export PathSelector, RandomPathSelector, SessionPathSelector, pathLength
+export SessionHop, randomHop, sampledHop, sampledHopFrom, explicitHop
+export SessionProfile, SessionSelectorParams, params
+export PathSelectionError, PathSelectionErrorKind
+export defaultPathSelector, coverPathSelector
+export setDefaultPathSelector, setCoverPathSelector
 
 export mix_node
 
