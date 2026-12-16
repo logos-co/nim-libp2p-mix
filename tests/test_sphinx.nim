@@ -7,6 +7,7 @@ import random, results
 import chronos
 import libp2p/crypto/crypto
 import libp2p_mix/[curve25519, key_rotation, serialization, sphinx, tag_manager, delay]
+from libp2p_mix/crypto import aes_ctr, kdf
 import ./tools/[unittest, crypto]
 
 # Helper function to pad/truncate message
@@ -45,6 +46,20 @@ proc createDummyData(): (
 template randomI(): SURBIdentifier =
   rng().generate(SURBIdentifier)
 
+proc exitPadding(packet: SphinxPacket, key: FieldElement): seq[byte] =
+  let (header, _) = packet.get()
+  let (alpha, beta, _) = header.get()
+  let secret = fieldElementToBytes(
+    multiplyPointWithSecret(bytesToAlphaFieldElement(alpha).get(), key)
+  )
+  proc headerKey(label: string): seq[byte] =
+    kdf(@(label.toOpenArrayByte(0, label.high)) & secret)
+
+  let decoded = aes_ctr(headerKey("aes_key"), headerKey("iv"), beta)
+  let start = AddrSize + DelaySize + SurbIdLen
+  let fillerStart = BetaSize - (PathLength - 1) * (t + 1) * k
+  decoded[start ..< fillerStart]
+
 # Unit tests for sphinx.nim
 suite "Sphinx Tests":
   var tm: TagManager
@@ -55,10 +70,37 @@ suite "Sphinx Tests":
   teardown:
     clearTags(tm)
 
+  test "forward and SURB exits use a zero prefix and fresh random padding":
+    let (message, privateKeys, publicKeys, delays, hops, dest) = createDummyData()
+    for isReply in [false, true]:
+      var previous: seq[byte]
+      for sample in 0 .. 1:
+        var packet =
+          if isReply:
+            let built = createSURB(publicKeys, delays, hops, randomI(), rng())
+              .expectMove("create SURB")
+            useSURB(built.surb, message)
+          else:
+            wrapInSphinxPacket(message, publicKeys, delays, hops, dest, rng()).get()
+        for i in 0 ..< PathLength - 1:
+          let step = processSphinxPacket(packet, privateKeys[i], tm).get()
+          require step.status == Intermediate
+          packet = SphinxPacket.deserialize(step.serializedSphinxPacket).get()
+
+        let padding = exitPadding(packet, privateKeys[^1])
+        check padding[0 ..< k] == newSeq[byte](k)
+        let unused = padding[k .. ^1]
+        check unused != newSeq[byte](unused.len)
+        if sample > 0:
+          check unused != previous
+        previous = unused
+        let terminal = processSphinxPacket(packet, privateKeys[^1], tm).get()
+        check terminal.status == (if isReply: Reply else: Exit)
+
   test "sphinx wrap and process":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
 
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     let packetBytes = sp.serialize()
@@ -101,7 +143,7 @@ suite "Sphinx Tests":
   test "sphinx exit rejects tampered payload":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
 
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -132,11 +174,16 @@ suite "Sphinx Tests":
 
   test "sphinx wrap empty public keys":
     let (message, _, _, delay, _, dest) = createDummyData()
-    check wrapInSphinxPacket(message, @[], delay, @[], dest).isErr
+    check wrapInSphinxPacket(message, @[], delay, @[], dest, rng()).isErr
+
+  test "sphinx_wrap_requires_rng":
+    let (message, _, publicKeys, delay, hops, dest) = createDummyData()
+    check wrapInSphinxPacket(message, publicKeys, delay, hops, dest, nil).error ==
+      "rng must not be nil"
 
   test "sphinx_process_invalid_mac":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "Sphinx wrap error"
       )
     let packetBytes = sp.serialize()
@@ -158,7 +205,7 @@ suite "Sphinx Tests":
 
   test "invalid MAC with replay precheck does not add tag":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -189,7 +236,7 @@ suite "Sphinx Tests":
 
   test "all-zero alpha is rejected before processing":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -208,7 +255,7 @@ suite "Sphinx Tests":
 
   test "zero supplied sharedSecret is rejected":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     let packet = SphinxPacket.deserialize(sp.serialize()).expect("deserialize error")
@@ -219,7 +266,7 @@ suite "Sphinx Tests":
 
   test "canonical low-order alpha is rejected after shared-secret computation":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -238,7 +285,7 @@ suite "Sphinx Tests":
 
   test "invalid alpha is rejected even when a valid sharedSecret is supplied":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -262,7 +309,7 @@ suite "Sphinx Tests":
 
   test "tampered Beta invalidates MAC":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -279,7 +326,7 @@ suite "Sphinx Tests":
 
   test "tampered Gamma invalidates MAC":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -297,7 +344,7 @@ suite "Sphinx Tests":
 
   test "tampered Delta passes MAC but corrupts message":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packetBytes = sp.serialize()
@@ -332,7 +379,7 @@ suite "Sphinx Tests":
   test "sphinx process duplicate tag":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
 
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "Sphinx wrap error"
       )
     let packetBytes = sp.serialize()
@@ -354,9 +401,8 @@ suite "Sphinx Tests":
 
   test "sphinx reports replay cache capacity separately from duplicates":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let packet = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
-        "Sphinx wrap error"
-      )
+    let packet = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng())
+      .expect("Sphinx wrap error")
     var bounded = TagManager.new(maxTags = 1, autoStart = false)
     bounded.addTag(default(Tag))
 
@@ -373,7 +419,7 @@ suite "Sphinx Tests":
     # (top bit set ⇒ value ≥ 2^255 > p) outright, which is strictly stronger.
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
 
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "Sphinx wrap error"
       )
     let packetBytes = sp.serialize()
@@ -398,7 +444,7 @@ suite "Sphinx Tests":
     # original packet processes normally; the malleated copy is non-canonical, so
     # checkReplay rejects it before the H(s) replay check rather than flagging it.
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     let packetBytes = sp.serialize()
@@ -435,9 +481,8 @@ suite "Sphinx Tests":
         message[i] = byte(rand(256))
       let paddedMessage = addPadding(message, MessageSize)
 
-      let sp = wrapInSphinxPacket(paddedMessage, publicKeys, delay, hops, dest).expect(
-          "Sphinx wrap error"
-        )
+      let sp = wrapInSphinxPacket(paddedMessage, publicKeys, delay, hops, dest, rng())
+        .expect("Sphinx wrap error")
       let packetBytes = sp.serialize()
 
       check packetBytes.len == PacketSize
@@ -694,7 +739,7 @@ suite "Sphinx Tests":
 
   test "checkReplay does not add tags before processing":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     let packet = SphinxPacket.deserialize(sp.serialize()).expect("deserialize error")
@@ -725,7 +770,7 @@ suite "Sphinx Tests":
 
   test "processSphinxPacket with reused sharedSecret":
     let (message, privateKeys, publicKeys, delay, hops, dest) = createDummyData()
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     let packet = SphinxPacket.deserialize(sp.serialize()).expect("deserialize error")
@@ -769,7 +814,7 @@ suite "Sphinx Key Rotation":
     ## A packet whose first hop is built for firstHopKey.
     var (message, _, publicKeys, delay, hops, dest) = createDummyData()
     publicKeys[0] = firstHopKey
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     SphinxPacket.deserialize(sp.serialize()).expect("deserialize error")
@@ -933,7 +978,7 @@ suite "Sphinx Key Rotation":
       rings.add(hopRing)
       publicKeys.add(hopRing.currentPublicKey().get())
 
-    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest).expect(
+    let sp = wrapInSphinxPacket(message, publicKeys, delay, hops, dest, rng()).expect(
         "sphinx wrap error"
       )
     var packet = SphinxPacket.deserialize(sp.serialize()).expect("deserialize error")
