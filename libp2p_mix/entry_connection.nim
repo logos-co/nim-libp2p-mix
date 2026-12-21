@@ -229,6 +229,9 @@ proc toConnection*(
   ## exchange and accepts a single `write`; open a connection per request.
   ## `readOnce` waits up to `params.replyTimeout` for the reply, then reports
   ## end-of-stream as it would for any peer that went away.
+  if not selector.isNil:
+    # Fail here and not at the first write.
+    ?srcMix.checkSelector(selector)
   if not srcMix.hasDestReadBehavior(codec):
     if params.expectReply.get(false):
       return err("no destination read behavior for codec")

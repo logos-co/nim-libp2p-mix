@@ -65,14 +65,15 @@ type
     candidates: Opt[seq[PeerId]]
       ## Retained set for this hop; none draws afresh for every path.
     source: Opt[seq[PeerId]]
-      ## Identities a fresh draw is limited to; none draws from the pool.
+      ## Identities a fresh draw is limited to; none draws from the
+      ## selector's own list, or from the pool when it has none.
     excluded: HashSet[PeerId] ## Never used at this hop.
 
   PathSelector* = ref object of RootObj
     ## Selects the relays of a path. Hops are ordered from the initiator
     ## outward and stay as configured for as long as the selector is used.
     ## Relay positions beyond the described hops are fresh draws.
-    nodePool*: MixNodePool
+    pool: MixNodePool
       ## Shared pool reference, not a copy. The selector reads current node
       ## data without modifying the pool.
     rng: Rng
@@ -81,6 +82,16 @@ type
     sampleFrom: Opt[seq[PeerId]]
       ## Identities every fresh draw without a list of its own is limited to;
       ## none draws from the pool.
+
+func nodePool*(selector: PathSelector): MixNodePool =
+  ## The pool the selector reads. It cannot be replaced.
+  selector.pool
+
+proc bindPool*(selector: PathSelector, nodePool: MixNodePool) =
+  ## For a type derived from PathSelector, which cannot be created through
+  ## PathSelector.new: set its pool once. A selector that has a pool keeps it.
+  if selector.pool.isNil:
+    selector.pool = nodePool
 
 func poolShortage(message: string): PathSelectionError =
   PathSelectionError(kind: PathSelectionErrorKind.PoolShortage, message: message)
@@ -227,7 +238,7 @@ func explicitHop*(
   ## be usable; metadata is resolved when selecting paths.
   HopDescription(kind: HopKind.Explicit, candidates: candidates, excluded: excluded)
 
-type SessionSelectorParams* = object
+type PathSelectorParams* = object
   ## All fields are required; these parameters are copied at construction.
   pathLength*: int
   hopCount*: int
@@ -240,7 +251,7 @@ type SessionProfile* {.pure.} = enum
   Standard
   Strict
 
-func params*(profile: SessionProfile): SessionSelectorParams =
+func params*(profile: SessionProfile): PathSelectorParams =
   ## Presets only: construction draws the candidate sets once.
   ## Profiles do not change the default selector used by Mix.
   ## Lengths include the endpoint that Mix fixes last (the destination as
@@ -248,11 +259,11 @@ func params*(profile: SessionProfile): SessionSelectorParams =
   ## beyond its retained sets: Lite 5-R-R, Standard 5-5-R, Strict 3-3-3-R.
   case profile
   of SessionProfile.Lite:
-    SessionSelectorParams(pathLength: 4, hopCount: 1, candidatesPerHop: 5)
+    PathSelectorParams(pathLength: 4, hopCount: 1, candidatesPerHop: 5)
   of SessionProfile.Standard:
-    SessionSelectorParams(pathLength: 4, hopCount: 2, candidatesPerHop: 5)
+    PathSelectorParams(pathLength: 4, hopCount: 2, candidatesPerHop: 5)
   of SessionProfile.Strict:
-    SessionSelectorParams(pathLength: 5, hopCount: 3, candidatesPerHop: 3)
+    PathSelectorParams(pathLength: 5, hopCount: 3, candidatesPerHop: 3)
 
 proc sampleSet(
     pool: MixNodePool,
@@ -370,7 +381,7 @@ proc new*(
   ## random.
   ?validateInputs(nodePool, rng, pathLength)
   let states = ?nodePool.initHops(rng, hops, pathLength)
-  ok(T(nodePool: nodePool, rng: rng, pathLen: pathLength, hops: states))
+  ok(T(pool: nodePool, rng: rng, pathLen: pathLength, hops: states))
 
 proc new*(
     T: typedesc[PathSelector],
@@ -380,7 +391,7 @@ proc new*(
 ): Result[T, string] =
   ## Every relay is a fresh draw from the pool.
   ?validateInputs(nodePool, rng, pathLength)
-  ok(T(nodePool: nodePool, rng: rng, pathLen: pathLength))
+  ok(T(pool: nodePool, rng: rng, pathLen: pathLength))
 
 proc new*(
     T: typedesc[PathSelector],
@@ -396,7 +407,7 @@ proc new*(
   ?validateInputs(nodePool, rng, pathLength)
   ok(
     T(
-      nodePool: nodePool,
+      pool: nodePool,
       rng: rng,
       pathLen: pathLength,
       sampleFrom: Opt.some(distinctIds(sampleFrom)),
@@ -404,7 +415,7 @@ proc new*(
   )
 
 proc paramHops(
-    params: SessionSelectorParams, sampleFrom: Opt[seq[PeerId]]
+    params: PathSelectorParams, sampleFrom: Opt[seq[PeerId]]
 ): Result[seq[HopDescription], string] =
   if params.hopCount < 0 or params.hopCount > params.pathLength - 1:
     return err("unsupported hop count")
@@ -422,7 +433,7 @@ proc new*(
     T: typedesc[PathSelector],
     nodePool: MixNodePool,
     rng: Rng,
-    params: SessionSelectorParams,
+    params: PathSelectorParams,
 ): Result[T, string] =
   ## A retained set of the same size for each of the first hopCount hops,
   ## drawn once from currently usable pool nodes. Request failures never
@@ -435,7 +446,7 @@ proc new*(
     T: typedesc[PathSelector],
     nodePool: MixNodePool,
     rng: Rng,
-    params: SessionSelectorParams,
+    params: PathSelectorParams,
     sampleFrom: seq[PeerId],
 ): Result[T, string] =
   ## Like the parameter constructor, but every retained set is drawn only
@@ -560,7 +571,7 @@ proc selectPath*(
   let pathLength = selector.pathLength
   ?request.validatePathRequest(pathLength)
 
-  ## call the path selector and validate the returned path.
+  # Ask the selector for a path, then check what it returned.
   let path = ?selector.samplePath(request)
   if path.len != pathLength:
     return err(invalidSelector("selector returned wrong path length"))

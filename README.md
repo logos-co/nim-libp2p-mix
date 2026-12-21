@@ -178,11 +178,21 @@ for them. If a set has no usable member, that request fails, and the selector
 works again when the pool recovers. See the
 [runnable example](examples/session_paths.nim).
 
-When migrating from the previous API, replace `RandomPathSelector.new(pool, rng)`
-with `mix.newPathSelector().get()`, and
-`SessionPathSelector.new(pool, rng, profile.params())` with
-`mix.newPathSelector(profile)`. `HopDescription` replaces `SessionHop`. All of
-them are exported by `libp2p_mix`.
+Every hop function also takes `excluded`, a list of identities that are never
+used at that hop, for example `randomHop(excluded = @[untrustedEntry])`.
+
+When migrating from the previous API:
+
+- `RandomPathSelector.new(pool, rng)` becomes `mix.newPathSelector().get()`.
+- `SessionPathSelector.new(pool, rng, profile.params())` becomes
+  `mix.newPathSelector(profile).get()`.
+- `SessionPathSelector.new(pool, rng, candidateSets)` becomes
+  `mix.newPathSelector([explicitHop(setA), explicitHop(setB)]).get()`.
+- `HopDescription` replaces `SessionHop`, and `PathSelectorParams` replaces
+  `SessionSelectorParams`.
+- `libp2p_mix` exports all of the above. It no longer exports
+  `PathSelectionError` and `PathSelectionErrorKind`: every function here
+  returns its error as a string.
 
 ### Hop address policy
 

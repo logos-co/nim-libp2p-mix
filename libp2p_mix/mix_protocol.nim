@@ -170,13 +170,13 @@ proc newPathSelector*(
   PathSelector.new(mixProto.nodePool, mixProto.rng, hops, pathLength)
 
 proc newPathSelector*(
-    mixProto: MixProtocol, params: SessionSelectorParams
+    mixProto: MixProtocol, params: PathSelectorParams
 ): Result[PathSelector, string] =
   ## A retained set of the same size for each of the first hops.
   PathSelector.new(mixProto.nodePool, mixProto.rng, params)
 
 proc newPathSelector*(
-    mixProto: MixProtocol, params: SessionSelectorParams, sampleFrom: seq[PeerId]
+    mixProto: MixProtocol, params: PathSelectorParams, sampleFrom: seq[PeerId]
 ): Result[PathSelector, string] =
   ## The retained sets are drawn only from the supplied identities. Fresh hops
   ## still draw from the pool.
@@ -192,7 +192,7 @@ proc newPathSelector*(
 ): Result[PathSelector, string] =
   mixProto.newPathSelector(profile.params(), sampleFrom)
 
-func checkSelector(
+func checkSelector*(
     mixProto: MixProtocol, selector: PathSelector
 ): Result[void, string] =
   ## Selection, hop addresses and key expiry must all use this node's pool.
