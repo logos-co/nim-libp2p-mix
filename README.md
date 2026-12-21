@@ -117,8 +117,72 @@ let response = await conn.readLp(maxBytes)
 
 For a complete worked example, see [`examples/mix_ping.nim`](examples/mix_ping.nim).
 
-For a caller-owned selector with retained candidate sets, reused across `send`
-and `createSurb`, see the runnable [session paths example](examples/session_paths.nim).
+### Choosing paths
+
+By default, Mix draws a fresh three-hop path from its pool for each packet. A
+`PathSelector` changes that. There is one selector type, and what it does
+depends on how it is created. `mix.newPathSelector` creates one that uses the
+node's own pool and random generator:
+
+```nim
+let random = mix.newPathSelector(pathLength = 4).get()
+let trusted = mix.newPathSelector(sampleFrom = trustedIds).get()
+let session = mix.newPathSelector(SessionProfile.Standard).get()
+```
+
+Pass a selector to `send`, `createSurb` or `toConnection` to use it for that
+call, or install it for every call that names none:
+
+```nim
+let control = mix.toConnection(destination, controlCodec, selector = session).get()
+let data = mix.toConnection(destination, dataCodec, selector = session).get()
+mix.setDefaultPathSelector(random).expect("selector of this node")
+```
+
+`setCoverPathSelector` does the same for cover packets. Mix accepts only a
+selector that uses its own pool.
+
+A profile gives the first hops a retained set of candidates, drawn once when
+the selector is created. Every path then takes those hops from the same sets,
+so keep the selector for related sends, connections and SURBs, and create
+another one for an unrelated session. `Lite`, `Standard` and `Strict` are the
+presets. `mix.newPathSelector(SessionProfile.Standard, sampleFrom = trustedIds)`
+draws the retained sets from the supplied identities only, while the other
+hops still draw from the pool.
+
+For anything else, describe the hops yourself, starting at this node:
+
+```nim
+let selector = mix.newPathSelector(
+  [sampledHopFrom(trustedIds, 3), randomHop(), explicitHop(exitSideIds)],
+  pathLength = 4,
+).get()
+```
+
+| Hop | Meaning |
+|---|---|
+| `randomHop()` | A fresh draw from the pool for each path. |
+| `randomHopFrom(ids)` | A fresh draw from the supplied identities for each path. |
+| `sampledHop(count)` | A retained set of `count` pool nodes, drawn at creation. |
+| `sampledHopFrom(ids, count)` | A retained set of `count` of the supplied identities. |
+| `explicitHop(ids)` | A retained set of exactly the supplied identities. |
+
+The path length includes the endpoint that Mix fixes last (the destination as
+exit, or this node on a reply path), so at most `pathLength - 1` hops can be
+described, and the hops that are not described are fresh draws. For a SURB,
+Mix reverses the relay positions, so the first described hop is still the one
+next to this node.
+
+Retained identities stay fixed, and each path uses the current pool records
+for them. If a set has no usable member, that request fails, and the selector
+works again when the pool recovers. See the
+[runnable example](examples/session_paths.nim).
+
+When migrating from the previous API, replace `RandomPathSelector.new(pool, rng)`
+with `mix.newPathSelector().get()`, and
+`SessionPathSelector.new(pool, rng, profile.params())` with
+`mix.newPathSelector(profile)`. `HopDescription` replaces `SessionHop`. All of
+them are exported by `libp2p_mix`.
 
 ### Hop address policy
 

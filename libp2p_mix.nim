@@ -76,7 +76,7 @@ export SpamProtectionDelayStrategy
 
 # Path selection exports
 export MinPathLength, DefaultPathLength, MaxPathLength
-export PathSelector, pathLength
+export PathSelector, pathLength, newPathSelector
 export HopDescription, randomHop, randomHopFrom, sampledHop, sampledHopFrom
 export explicitHop
 export SessionProfile, SessionSelectorParams, params

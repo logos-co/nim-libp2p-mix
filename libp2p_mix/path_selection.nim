@@ -6,7 +6,7 @@
 ## Each hop is a fresh draw for every path or a set of candidates retained for
 ## as long as the selector is used.
 
-import std/[sets, sequtils, algorithm]
+import std/sets
 import results
 import libp2p/[peerid, multiaddress]
 import libp2p/crypto/secp
@@ -71,13 +71,16 @@ type
   PathSelector* = ref object of RootObj
     ## Selects the relays of a path. Hops are ordered from the initiator
     ## outward and stay as configured for as long as the selector is used.
-    ## Relay positions beyond the described hops are fresh draws from the pool.
+    ## Relay positions beyond the described hops are fresh draws.
     nodePool*: MixNodePool
       ## Shared pool reference, not a copy. The selector reads current node
       ## data without modifying the pool.
     rng: Rng
     pathLen: int
     hops: seq[HopState]
+    sampleFrom: Opt[seq[PeerId]]
+      ## Identities every fresh draw without a list of its own is limited to;
+      ## none draws from the pool.
 
 func poolShortage*(message: string): PathSelectionError =
   PathSelectionError(kind: PathSelectionErrorKind.PoolShortage, message: message)
@@ -103,12 +106,9 @@ func relayCount*(request: PathRequest, pathLength: int): int =
   else:
     pathLength
 
-func excludedAt*(request: PathRequest, position: int): HashSet[PeerId] =
-  ## Identities the request forbids at a zero-based relay position.
-  if position == 0 and request.excludedFirstHop.len > 0:
-    request.excluded + request.excludedFirstHop
-  else:
-    request.excluded
+func isExcluded*(request: PathRequest, peerId: PeerId, position: int): bool =
+  ## Whether the request forbids this identity at a zero-based relay position.
+  peerId in request.excluded or (position == 0 and peerId in request.excludedFirstHop)
 
 proc hasRoutingInfo(info: MixPubInfo): bool =
   info.mixPubKey != default(FieldElement) and
@@ -163,10 +163,13 @@ proc drawPoolNode*(
     rng: Rng,
     candidateIds: var seq[PeerId],
     reservedIds: var HashSet[PeerId],
-    excludedAtPosition: HashSet[PeerId] = default(HashSet[PeerId]),
+    excluded: HashSet[PeerId] = default(HashSet[PeerId]),
+    request: PathRequest = PathRequest(),
+    position: int = 0,
 ): Result[MixHop, PathSelectionError] =
   ## Try IDs in random order until one can be reserved or the candidates run out.
-  ## Restore IDs excluded only at this position so later hops can use them.
+  ## An ID is skipped when the hop excludes it or the request forbids it at
+  ## this position. Skipped IDs are restored so later hops can use them.
   ## The candidate count must fit the 32-bit range supported by rng.rand.
   var skipped: seq[PeerId]
   defer:
@@ -177,7 +180,7 @@ proc drawPoolNode*(
     candidateIds.del(index)
     if peerId in reservedIds:
       continue
-    if peerId in excludedAtPosition:
+    if peerId in excluded or request.isExcluded(peerId, position):
       skipped.add(peerId)
       continue
     let hop = pool.getHop(peerId).valueOr:
@@ -227,7 +230,9 @@ func explicitHop*(
 type SessionSelectorParams* = object
   ## All fields are required; these parameters are copied at construction.
   pathLength*: int
-  hopCount*: int ## Number of retained candidate sets, counted from the initiator.
+  hopCount*: int
+    ## Number of retained candidate sets, counted from the initiator, at most
+    ## pathLength - 1.
   candidatesPerHop*: int
 
 type SessionProfile* {.pure.} = enum
@@ -273,10 +278,10 @@ proc initHops(
   ## Validate the hop descriptions, then draw sampled sets once. Retained sets
   ## are disjoint. Current metadata and the request's exclusions are checked
   ## during path selection.
-  # A request with an endpoint has pathLength - 1 relays and leaves the last
-  # description unused.
-  if hops.len > pathLength:
-    return err("more hop descriptions than path positions")
+  # A request with an endpoint has pathLength - 1 relays, so that is the most
+  # that can be described. Without an endpoint the last relay is a fresh draw.
+  if hops.len > pathLength - 1:
+    return err("too many hop descriptions")
   var
     states: seq[HopState]
     reservedIds: HashSet[PeerId]
@@ -337,15 +342,6 @@ proc initHops(
       states[index].candidates = Opt.some(ids)
   ok(states)
 
-func excludedAt(
-    selector: PathSelector, request: PathRequest, index, position: int
-): HashSet[PeerId] =
-  ## Combine the request's exclusions for this packet position with the
-  ## selector's exclusions for the hop placed there.
-  result = request.excludedAt(position)
-  if index < selector.hops.len:
-    result.incl(selector.hops[index].excluded)
-
 method pathLength*(selector: PathSelector): int {.base, gcsafe, raises: [].} =
   ## Read-only packet length, fixed when the selector is created.
   selector.pathLen
@@ -381,12 +377,10 @@ proc new*(
     nodePool: MixNodePool,
     rng: Rng,
     pathLength: int = DefaultPathLength,
-): T =
-  ## Every relay is a fresh draw from the pool. This cannot fail, so it
-  ## returns the selector itself.
-  doAssert not rng.isNil, "path selection requires a CSPRNG"
-  doAssert validatePathLength(pathLength).isOk, "unsupported path length"
-  T(nodePool: nodePool, rng: rng, pathLen: pathLength)
+): Result[T, string] =
+  ## Every relay is a fresh draw from the pool.
+  ?validateInputs(nodePool, rng, pathLength)
+  ok(T(nodePool: nodePool, rng: rng, pathLen: pathLength))
 
 proc new*(
     T: typedesc[PathSelector],
@@ -394,23 +388,25 @@ proc new*(
     rng: Rng,
     pathLength: int = DefaultPathLength,
     sampleFrom: seq[PeerId],
-): T =
+): Result[T, string] =
   ## Every relay is a fresh draw from the supplied identities only. They are
   ## still resolved through the pool for each path, so unknown or unusable
   ## ones are skipped. With too few usable identities, including an empty
   ## list, every request fails.
-  doAssert not rng.isNil, "path selection requires a CSPRNG"
-  doAssert validatePathLength(pathLength).isOk, "unsupported path length"
-  let source = distinctIds(sampleFrom)
-  var hops: seq[HopState]
-  for _ in 0 ..< pathLength:
-    hops.add(HopState(source: Opt.some(source)))
-  T(nodePool: nodePool, rng: rng, pathLen: pathLength, hops: hops)
+  ?validateInputs(nodePool, rng, pathLength)
+  ok(
+    T(
+      nodePool: nodePool,
+      rng: rng,
+      pathLen: pathLength,
+      sampleFrom: Opt.some(distinctIds(sampleFrom)),
+    )
+  )
 
 proc paramHops(
     params: SessionSelectorParams, sampleFrom: Opt[seq[PeerId]]
 ): Result[seq[HopDescription], string] =
-  if params.hopCount < 0 or params.hopCount > params.pathLength:
+  if params.hopCount < 0 or params.hopCount > params.pathLength - 1:
     return err("unsupported hop count")
   if params.candidatesPerHop < 1:
     return err("candidate count must be positive")
@@ -473,26 +469,32 @@ method samplePath*(
     return err(invalidSelector("missing CSPRNG"))
 
   var (path, reservedIds) = ?placeEndpoint(request, selector.pathLen)
+  let relays = request.relayCount(selector.pathLen)
   # Hops are counted from the initiator, which is where forward and cover
   # paths start and where a SURB path ends.
-  var positions = toSeq(0 ..< request.relayCount(selector.pathLen))
-  if request.purpose == PathPurpose.Surb:
-    positions.reverse()
-  # With an endpoint there is one relay fewer, so a last description is unused.
-  let described = min(selector.hops.len, positions.len)
+  template positionOf(index: int): int =
+    if request.purpose == PathPurpose.Surb:
+      relays - 1 - index
+    else:
+      index
+
+  # There are never more described hops than relays.
+  let described = selector.hops.len
 
   # Fill retained sets first so a later draw cannot take a set's last candidate.
   for index in 0 ..< described:
     if selector.hops[index].candidates.isNone:
       continue
-    let position = positions[index]
+    let position = positionOf(index)
     # The draw consumes IDs. Keep the retained set intact for later packets.
     var remaining = selector.hops[index].candidates.get()
     path[position] = selector.nodePool.drawPoolNode(
       selector.rng,
       remaining,
       reservedIds,
-      selector.excludedAt(request, index, position),
+      selector.hops[index].excluded,
+      request,
+      position,
     ).valueOr:
       return err(
         poolShortage(
@@ -501,36 +503,52 @@ method samplePath*(
         )
       )
 
-  # Then the fresh draws that are limited to a list, for the same reason.
+  # Then the fresh draws that have a list of their own, for the same reason.
   for index in 0 ..< described:
     if selector.hops[index].candidates.isSome or selector.hops[index].source.isNone:
       continue
-    let position = positions[index]
+    let position = positionOf(index)
     var remaining = selector.hops[index].source.get()
     path[position] = ?selector.nodePool.drawPoolNode(
       selector.rng,
       remaining,
       reservedIds,
-      selector.excludedAt(request, index, position),
+      selector.hops[index].excluded,
+      request,
+      position,
     )
 
-  # The remaining hops draw from the pool: described ones, then the rest.
+  # The remaining hops share one list: the selector's own, or the pool.
+  const none = default(HashSet[PeerId])
   var
-    candidateIds: seq[PeerId]
-    poolLoaded = false
-  for index, position in positions:
+    common: seq[PeerId]
+    loaded = false
+  for index in 0 ..< relays:
     if index < described and
         (selector.hops[index].candidates.isSome or selector.hops[index].source.isSome):
       continue
-    if not poolLoaded:
-      candidateIds = selector.nodePool.peerIds()
-      poolLoaded = true
-    path[position] = ?selector.nodePool.drawPoolNode(
-      selector.rng,
-      candidateIds,
-      reservedIds,
-      selector.excludedAt(request, index, position),
-    )
+    if not loaded:
+      common =
+        if selector.sampleFrom.isSome:
+          selector.sampleFrom.get()
+        else:
+          selector.nodePool.peerIds()
+      loaded = true
+    let position = positionOf(index)
+    path[position] =
+      if index < described:
+        ?selector.nodePool.drawPoolNode(
+          selector.rng,
+          common,
+          reservedIds,
+          selector.hops[index].excluded,
+          request,
+          position,
+        )
+      else:
+        ?selector.nodePool.drawPoolNode(
+          selector.rng, common, reservedIds, none, request, position
+        )
   ok(path)
 
 proc selectPath*(
@@ -556,7 +574,6 @@ proc selectPath*(
     if position >= relays:
       if hop.info != request.endpoint.get():
         return err(invalidSelector("selector changed the endpoint"))
-    elif peerId in request.excluded or
-        (position == 0 and peerId in request.excludedFirstHop):
+    elif request.isExcluded(peerId, position):
       return err(invalidSelector("selector returned an excluded node"))
   ok(path)

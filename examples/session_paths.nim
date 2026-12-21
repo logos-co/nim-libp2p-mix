@@ -75,9 +75,7 @@ proc sessionPathsSimulation() {.async: (raises: [Exception]).} =
     # Initialize once per logical session, before creating any reply blocks.
     # Standard needs ten distinct usable pool nodes; this pool contains eleven.
     # Each request keeps the destination out of the sampled relay positions.
-    let selector = PathSelector.new(sender.nodePool, rng, profile.params()).expect(
-        "initialize the selector"
-      )
+    let selector = sender.newPathSelector(profile).expect("initialize the selector")
 
     for message in 1 .. 2:
       let payload = @[byte(ord(profile)), byte(message)]

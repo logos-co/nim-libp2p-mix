@@ -146,13 +146,68 @@ func coverPathSelector*(mixProto: MixProtocol): PathSelector =
   ## The selector for cover packets.
   mixProto.coverSelector
 
+proc newPathSelector*(
+    mixProto: MixProtocol, pathLength: int = DefaultPathLength
+): Result[PathSelector, string] =
+  ## A selector for this node that draws every relay afresh from the pool.
+  ## Each call returns an independent selector.
+  PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength)
+
+proc newPathSelector*(
+    mixProto: MixProtocol, pathLength: int = DefaultPathLength, sampleFrom: seq[PeerId]
+): Result[PathSelector, string] =
+  ## Every relay is a fresh draw from the supplied identities only.
+  PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength, sampleFrom)
+
+proc newPathSelector*(
+    mixProto: MixProtocol,
+    hops: openArray[HopDescription],
+    pathLength: int = DefaultPathLength,
+): Result[PathSelector, string] =
+  ## Describe the relay hops from this node outward. Retained sets are drawn
+  ## now, so keep the selector for related sends, connections and SURBs, and
+  ## create another one for an unrelated session.
+  PathSelector.new(mixProto.nodePool, mixProto.rng, hops, pathLength)
+
+proc newPathSelector*(
+    mixProto: MixProtocol, params: SessionSelectorParams
+): Result[PathSelector, string] =
+  ## A retained set of the same size for each of the first hops.
+  PathSelector.new(mixProto.nodePool, mixProto.rng, params)
+
+proc newPathSelector*(
+    mixProto: MixProtocol, params: SessionSelectorParams, sampleFrom: seq[PeerId]
+): Result[PathSelector, string] =
+  ## The retained sets are drawn only from the supplied identities. Fresh hops
+  ## still draw from the pool.
+  PathSelector.new(mixProto.nodePool, mixProto.rng, params, sampleFrom)
+
+proc newPathSelector*(
+    mixProto: MixProtocol, profile: SessionProfile
+): Result[PathSelector, string] =
+  mixProto.newPathSelector(profile.params())
+
+proc newPathSelector*(
+    mixProto: MixProtocol, profile: SessionProfile, sampleFrom: seq[PeerId]
+): Result[PathSelector, string] =
+  mixProto.newPathSelector(profile.params(), sampleFrom)
+
+func checkSelector(
+    mixProto: MixProtocol, selector: PathSelector
+): Result[void, string] =
+  ## Selection, hop addresses and key expiry must all use this node's pool.
+  if selector.isNil:
+    return err("path selector must not be nil")
+  if selector.nodePool != mixProto.nodePool:
+    return err("path selector belongs to a different mix node pool")
+  ok()
+
 proc setDefaultPathSelector*(
     mixProto: MixProtocol, selector: PathSelector
 ): Result[void, string] =
   ## Replace the selector for sends and SURB creation that supply none. This
   ## also changes their path length. Cover packets are not affected.
-  if selector.isNil:
-    return err("path selector must not be nil")
+  ?mixProto.checkSelector(selector)
   mixProto.defaultSelector = selector
   ok()
 
@@ -166,8 +221,7 @@ proc setCoverPathSelector*(
   ## The cover strategy keeps the emission rate of its own configured length. A
   ## longer selector therefore uses more forwarding slots across the network
   ## than that rate assumes.
-  if selector.isNil:
-    return err("path selector must not be nil")
+  ?mixProto.checkSelector(selector)
   mixProto.coverSelector = selector
   ok()
 
@@ -1057,6 +1111,10 @@ proc selectPathFor(
 ): Result[MixPath, string] {.gcsafe, raises: [].} =
   ## Select a path and count a failure under `origin`, with the label chosen
   ## from the kind of error and not from its text.
+  # A caller-owned selector is checked here too: it bypasses the setters.
+  mixProto.checkSelector(selector).isOkOr:
+    mix_messages_error.inc(labelValues = [origin, "PATH_SELECTION"])
+    return err(error)
   let path = selector.selectPath(request).valueOr:
     let reason =
       case error.kind
@@ -1370,10 +1428,8 @@ proc createSurb*(
     mixProto: MixProtocol, destination: MixDestination, pathLength: int
 ): Result[SurbBuild, string] =
   ## Convenience overload for a random return path of the requested length.
-  ?validatePathLength(pathLength)
-  mixProto.createSurb(
-    destination, PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength)
-  )
+  let selector = ?mixProto.newPathSelector(pathLength)
+  mixProto.createSurb(destination, selector)
 
 proc sendLocal(
     mixProto: MixProtocol,
@@ -1620,14 +1676,9 @@ proc anonymizeLocalProtocolSend*(
 ): Future[Result[Opt[SurbSession], string]] {.
     async: (raises: [CancelledError, LPStreamError])
 .} =
-  ?validatePathLength(pathLength)
+  let selector = ?mixProto.newPathSelector(pathLength)
   await mixProto.anonymizeLocalProtocolSend(
-    incoming,
-    move(msg),
-    codec,
-    destination,
-    numSurbs,
-    PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
+    incoming, move(msg), codec, destination, numSurbs, selector
   )
 
 proc send*(
@@ -1701,13 +1752,8 @@ proc send*(
     pathLength: int,
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   ## Convenience overload for a random path of the requested length.
-  ?validatePathLength(pathLength)
-  await mixProto.send(
-    destination,
-    service,
-    move(payload),
-    PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
-  )
+  let selector = ?mixProto.newPathSelector(pathLength)
+  await mixProto.send(destination, service, move(payload), selector)
 
 proc send*(
     mixProto: MixProtocol,
@@ -1717,13 +1763,8 @@ proc send*(
     pathLength: int,
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   ## Convenience overload for a random path to an explicit exit.
-  ?validatePathLength(pathLength)
-  await mixProto.send(
-    destination,
-    service,
-    move(payload),
-    PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
-  )
+  let selector = ?mixProto.newPathSelector(pathLength)
+  await mixProto.send(destination, service, move(payload), selector)
 
 proc sendWithSurb*(
     mixProto: MixProtocol, surb: sink SURB, payload: sink seq[byte]
@@ -2151,12 +2192,12 @@ proc init*(
   mixProto.switch = switch
   mixProto.rng = switch.rng
   mixProto.relayPool = MixNodePool.new(switch.peerStore, hopAddressPolicy, maxRecordAge)
-  mixProto.defaultSelector = PathSelector.new(mixProto.nodePool, mixProto.rng)
+  mixProto.defaultSelector = mixProto.newPathSelector().expect("default path selector")
   var coverPathLength = DefaultPathLength
   if coverTraffic.isSome:
     coverPathLength = coverTraffic.get().pathLength
   mixProto.coverSelector =
-    PathSelector.new(mixProto.nodePool, mixProto.rng, coverPathLength)
+    mixProto.newPathSelector(coverPathLength).expect("cover path selector")
   mixProto.tagManager = tagManager
   mixProto.keyRing = keyRing
   mixProto.surbStore = store
