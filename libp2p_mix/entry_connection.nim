@@ -4,7 +4,7 @@
 import hashes, chronos, results, chronicles, metrics
 import libp2p/stream/connection
 import libp2p/varint
-import ./[mix_protocol, mix_metrics, surb_store]
+import ./[mix_protocol, mix_metrics, surb_store, path_selection]
 from padding import DataSize
 
 logScope:
@@ -171,6 +171,7 @@ proc new*(
     destination: MixDestination,
     codec: string,
     params: MixParameters,
+    selector: PathSelector = nil,
 ): T {.raises: [].} =
   let expectReply = params.expectReply.get(false)
   let numSurbs =
@@ -198,7 +199,7 @@ proc new*(
   ): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
     let session = (
       await srcMix.anonymizeLocalProtocolSend(
-        instance.incoming, move(msg), codec, dest, numSurbs
+        instance.incoming, move(msg), codec, dest, numSurbs, selector
       )
     ).valueOr:
       raise newException(LPStreamError, error)
@@ -214,19 +215,27 @@ proc toConnection*(
     destination: MixDestination,
     codec: string,
     params: MixParameters = MixParameters(),
+    selector: PathSelector = nil,
 ): Result[Connection, string] {.gcsafe, raises: [].} =
   ## Create a stream to send and optionally receive responses.
   ## Under the hood it will wrap the message in a sphinx packet
-  ## and send it via a random mix path.
+  ## and send it via a mix path.
+  ##
+  ## Every write selects its path, and the return paths of its reply SURBs,
+  ## with `selector`. Without one, it uses the default selector that Mix holds
+  ## at the time of the write.
   ##
   ## When `expectReply` is set the connection models one request/response
   ## exchange and accepts a single `write`; open a connection per request.
   ## `readOnce` waits up to `params.replyTimeout` for the reply, then reports
   ## end-of-stream as it would for any peer that went away.
+  if not selector.isNil:
+    # Fail here and not at the first write.
+    ?srcMix.checkSelector(selector)
   if not srcMix.hasDestReadBehavior(codec):
     if params.expectReply.get(false):
       return err("no destination read behavior for codec")
     else:
       warn "no destination read behavior for codec", codec
 
-  ok(MixEntryConnection.new(srcMix, destination, codec, params))
+  ok(MixEntryConnection.new(srcMix, destination, codec, params, selector))

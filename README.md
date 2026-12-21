@@ -50,7 +50,8 @@ tests/                    Unit tests
   └── tools/              Test helpers (vendored from nim-libp2p tests/tools/)
 
 examples/
-  └── mix_ping.nim        End-to-end demo: ping over a 10-node mix network
+  ├── mix_ping.nim        End-to-end demo: ping over a 10-node mix network
+  └── session_paths.nim   Profile-based sessions with forward and SURB round trips
 
 config.nims               Project-wide compiler config (--mm:refc, paths)
 tests/config.nims         Test-only defines (-d:metrics, libp2p subsystems)
@@ -116,6 +117,83 @@ let response = await conn.readLp(maxBytes)
 
 For a complete worked example, see [`examples/mix_ping.nim`](examples/mix_ping.nim).
 
+### Choosing paths
+
+By default, Mix draws a fresh three-hop path from its pool for each packet. A
+`PathSelector` changes that. There is one selector type, and what it does
+depends on how it is created. `mix.newPathSelector` creates one that uses the
+node's own pool and random generator:
+
+```nim
+let random = mix.newPathSelector(pathLength = 4).get()
+let trusted = mix.newPathSelector(sampleFrom = trustedIds).get()
+let session = mix.newPathSelector(SessionProfile.Standard).get()
+```
+
+Pass a selector to `send`, `createSurb` or `toConnection` to use it for that
+call, or install it for every call that names none:
+
+```nim
+let control = mix.toConnection(destination, controlCodec, selector = session).get()
+let data = mix.toConnection(destination, dataCodec, selector = session).get()
+mix.setDefaultPathSelector(random).expect("selector of this node")
+```
+
+`setCoverPathSelector` does the same for cover packets. Mix accepts only a
+selector that uses its own pool.
+
+A profile gives the first hops a retained set of candidates, drawn once when
+the selector is created. Every path then takes those hops from the same sets,
+so keep the selector for related sends, connections and SURBs, and create
+another one for an unrelated session. `Lite`, `Standard` and `Strict` are the
+presets. `mix.newPathSelector(SessionProfile.Standard, sampleFrom = trustedIds)`
+draws the retained sets from the supplied identities only, while the other
+hops still draw from the pool.
+
+For anything else, describe the hops yourself, starting at this node:
+
+```nim
+let selector = mix.newPathSelector(
+  [sampledHopFrom(trustedIds, 3), randomHop(), explicitHop(exitSideIds)],
+  pathLength = 4,
+).get()
+```
+
+| Hop | Meaning |
+|---|---|
+| `randomHop()` | A fresh draw from the pool for each path. |
+| `randomHopFrom(ids)` | A fresh draw from the supplied identities for each path. |
+| `sampledHop(count)` | A retained set of `count` pool nodes, drawn at creation. |
+| `sampledHopFrom(ids, count)` | A retained set of `count` of the supplied identities. |
+| `explicitHop(ids)` | A retained set of exactly the supplied identities. |
+
+The path length includes the endpoint that Mix fixes last (the destination as
+exit, or this node on a reply path), so at most `pathLength - 1` hops can be
+described, and the hops that are not described are fresh draws. For a SURB,
+Mix reverses the relay positions, so the first described hop is still the one
+next to this node.
+
+Retained identities stay fixed, and each path uses the current pool records
+for them. If a set has no usable member, that request fails, and the selector
+works again when the pool recovers. See the
+[runnable example](examples/session_paths.nim).
+
+Every hop function also takes `excluded`, a list of identities that are never
+used at that hop, for example `randomHop(excluded = @[untrustedEntry])`.
+
+When migrating from the previous API:
+
+- `RandomPathSelector.new(pool, rng)` becomes `mix.newPathSelector().get()`.
+- `SessionPathSelector.new(pool, rng, profile.params())` becomes
+  `mix.newPathSelector(profile).get()`.
+- `SessionPathSelector.new(pool, rng, candidateSets)` becomes
+  `mix.newPathSelector([explicitHop(setA), explicitHop(setB)]).get()`.
+- `HopDescription` replaces `SessionHop`, and `PathSelectorParams` replaces
+  `SessionSelectorParams`.
+- `libp2p_mix` exports all of the above. It no longer exports
+  `PathSelectionError` and `PathSelectionErrorKind`: every function here
+  returns its error as a string.
+
 ### Hop address policy
 
 Each node on a mix path is dialed by the node before it, at the address that the sender wrote in the packet. For example, a node at home has the address `192.168.1.20`, and a sender on the internet puts that node on a path. The node before it dials `192.168.1.20` from another network, the dial fails, and the message is lost.
@@ -165,7 +243,8 @@ is not the only traffic class departing exactly on its emission schedule.
 
 ```nim
 let ct = ConstantRateCoverTraffic.new(
-  totalSlots = 10, epochDuration = 10.seconds, useInternalEpochTimer = true
+  totalSlots = 10, epochDuration = 10.seconds, useInternalEpochTimer = true,
+  pathLength = 3, # Default; supported lengths are 3–5, including the origin.
 )
 
 # Optional: custom means (hop mean vs independent sender-hold mean)
@@ -441,6 +520,17 @@ To build the binary without auto-cleanup:
 nim c -d:metrics -o:mix_ping examples/mix_ping.nim
 ./mix_ping
 ```
+
+To run two round trips for each session profile (Lite, Standard, and Strict):
+
+```bash
+nim c -r -d:metrics examples/session_paths.nim
+```
+
+This starts 12 local Mix nodes, reuses one selector per profile, and carries a
+fresh SURB in each request. It verifies each recovered reply and logs six
+`Session round trip completed` messages. Like the ping example, it uses local
+ports starting at 4242; run the examples separately.
 
 ### Cleaning
 
