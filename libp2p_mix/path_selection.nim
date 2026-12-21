@@ -82,13 +82,13 @@ type
       ## Identities every fresh draw without a list of its own is limited to;
       ## none draws from the pool.
 
-func poolShortage*(message: string): PathSelectionError =
+func poolShortage(message: string): PathSelectionError =
   PathSelectionError(kind: PathSelectionErrorKind.PoolShortage, message: message)
 
-func invalidRequest*(message: string): PathSelectionError =
+func invalidRequest(message: string): PathSelectionError =
   PathSelectionError(kind: PathSelectionErrorKind.InvalidRequest, message: message)
 
-func invalidSelector*(message: string): PathSelectionError =
+func invalidSelector(message: string): PathSelectionError =
   PathSelectionError(kind: PathSelectionErrorKind.InvalidSelector, message: message)
 
 func `$`*(error: PathSelectionError): string =
@@ -99,14 +99,14 @@ func validatePathLength*(pathLength: int): Result[void, string] =
     return err("unsupported path length")
   ok()
 
-func relayCount*(request: PathRequest, pathLength: int): int =
+func relayCount(request: PathRequest, pathLength: int): int =
   ## Positions the selector fills: all of them, or all but the endpoint.
   if request.endpoint.isSome:
     pathLength - 1
   else:
     pathLength
 
-func isExcluded*(request: PathRequest, peerId: PeerId, position: int): bool =
+func isExcluded(request: PathRequest, peerId: PeerId, position: int): bool =
   ## Whether the request forbids this identity at a zero-based relay position.
   peerId in request.excluded or (position == 0 and peerId in request.excludedFirstHop)
 
@@ -114,7 +114,7 @@ proc hasRoutingInfo(info: MixPubInfo): bool =
   info.mixPubKey != default(FieldElement) and
     multiAddrToBytes(info.peerId, info.multiAddr).isOk
 
-proc validatePathRequest*(
+proc validatePathRequest(
     request: PathRequest, pathLength: int
 ): Result[void, PathSelectionError] =
   ## Validate before selecting any nodes. This checks request structure and
@@ -135,14 +135,14 @@ proc validatePathRequest*(
     return err(invalidRequest("endpoint is excluded"))
   ok()
 
-func distinctIds*(ids: openArray[PeerId]): seq[PeerId] =
+func distinctIds(ids: openArray[PeerId]): seq[PeerId] =
   ## Keep the first occurrence of each identity so repeats add no weight.
   var seen: HashSet[PeerId]
   for peerId in ids:
     if not seen.containsOrIncl(peerId):
       result.add(peerId)
 
-proc placeEndpoint*(
+proc placeEndpoint(
     request: PathRequest, pathLength: int
 ): Result[tuple[path: MixPath, reservedIds: HashSet[PeerId]], PathSelectionError] =
   ## The request has already been validated by selectPath.
@@ -158,7 +158,7 @@ proc placeEndpoint*(
     reservedIds.incl(endpoint.peerId)
   ok((path, reservedIds))
 
-proc drawPoolNode*(
+proc drawPoolNode(
     pool: MixNodePool,
     rng: Rng,
     candidateIds: var seq[PeerId],

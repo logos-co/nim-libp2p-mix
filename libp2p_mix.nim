@@ -80,7 +80,6 @@ export PathSelector, pathLength, newPathSelector
 export HopDescription, randomHop, randomHopFrom, sampledHop, sampledHopFrom
 export explicitHop
 export SessionProfile, SessionSelectorParams, params
-export PathSelectionError, PathSelectionErrorKind
 export defaultPathSelector, coverPathSelector
 export setDefaultPathSelector, setCoverPathSelector
 

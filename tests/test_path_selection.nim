@@ -15,61 +15,6 @@ import libp2p_mix/[cover_traffic, sphinx, key_rotation]
 import ./utils
 import ./tools/[unittest, crypto, lifecycle]
 
-suite "Path request validation":
-  var
-    nodes: seq[MixPubInfo]
-    request: PathRequest
-    pathLength: int
-
-  setup:
-    nodes =
-      MixNodeInfo.generateRandomMany(MaxPathLength, rng()).mapIt(it.toMixPubInfo())
-    request = PathRequest(purpose: PathPurpose.Forward)
-    pathLength = DefaultPathLength
-
-  test "forward requests need no endpoint at any supported length":
-    for length in MinPathLength .. MaxPathLength:
-      pathLength = length
-      check request.validatePathRequest(pathLength).isOk
-
-  test "reply and cover requests need an endpoint":
-    for purpose in [PathPurpose.Surb, PathPurpose.Cover]:
-      request = PathRequest(purpose: purpose)
-      check request.validatePathRequest(pathLength).error.message ==
-        "reply and cover paths need an endpoint"
-      request.endpoint = Opt.some(nodes[0])
-      check request.validatePathRequest(pathLength).isOk
-
-  test "an endpoint cannot be excluded from its own path":
-    request.endpoint = Opt.some(nodes[0])
-    # Only the first hop is filtered here, so this does not conflict.
-    request.excludedFirstHop.incl(nodes[0].peerId)
-    check request.validatePathRequest(pathLength).isOk
-    request.excluded.incl(nodes[0].peerId)
-    check request.validatePathRequest(pathLength).error.message == "endpoint is excluded"
-
-  test "unsupported selector lengths are rejected":
-    for length in [-1, 0, 1, MinPathLength - 1, MaxPathLength + 1]:
-      pathLength = length
-      let outcome = request.validatePathRequest(pathLength)
-      require outcome.isErr
-      check outcome.error.message == "unsupported path length"
-
-  test "an endpoint needs a mix key and an encodable address":
-    var invalid = nodes[0]
-    invalid.mixPubKey = default(typeof(invalid.mixPubKey))
-    request.endpoint = Opt.some(invalid)
-    let missingKey = request.validatePathRequest(pathLength)
-    require missingKey.isErr
-    check missingKey.error.message == "unusable endpoint"
-
-    invalid = nodes[0]
-    invalid.multiAddr = MultiAddress.init("/ip6/::1/tcp/4242").get()
-    request.endpoint = Opt.some(invalid)
-    let unsupportedAddress = request.validatePathRequest(pathLength)
-    require unsupportedAddress.isErr
-    check unsupportedAddress.error.message == "unusable endpoint"
-
 proc toHops(nodes: seq[MixPubInfo]): MixPath =
   ## Test selectors keep plain node lists; encode them as a strategy would.
   for info in nodes:
@@ -79,21 +24,28 @@ proc infos(path: MixPath): seq[MixPubInfo] =
   ## The selected nodes without their address encodings.
   path.mapIt(it.info)
 
+func selectorFault(message: string): PathSelectionError =
+  PathSelectionError(kind: PathSelectionErrorKind.InvalidSelector, message: message)
+
 type SuppliedPathSelector = ref object of PathSelector
   path: seq[MixPubInfo]
   calls: int
   failure: string
   length: int
+  exactLength: bool ## Report `length` even when it is zero.
 
 method pathLength(selector: SuppliedPathSelector): int {.gcsafe, raises: [].} =
-  if selector.length == 0: DefaultPathLength else: selector.length
+  if selector.length == 0 and not selector.exactLength:
+    DefaultPathLength
+  else:
+    selector.length
 
 method samplePath(
     selector: SuppliedPathSelector, request: PathRequest
 ): Result[MixPath, PathSelectionError] {.gcsafe, raises: [].} =
   inc selector.calls
   if selector.failure.len > 0:
-    return err(invalidSelector(selector.failure))
+    return err(selectorFault(selector.failure))
   ok(selector.path.toHops())
 
 type ResolvingPathSelector = ref object of PathSelector
@@ -108,9 +60,75 @@ method samplePath(
   var path: MixPath
   for peerId in selector.peerIds:
     let hop = selector.nodePool.getHop(peerId).valueOr:
-      return err(poolShortage("stored candidate is unavailable"))
+      return err(
+        PathSelectionError(
+          kind: PathSelectionErrorKind.PoolShortage,
+          message: "stored candidate is unavailable",
+        )
+      )
     path.add(hop)
   ok(path)
+
+suite "Path request validation":
+  var
+    pool: MixNodePool
+    nodes: seq[MixPubInfo]
+    selector: PathSelector
+    request: PathRequest
+
+  setup:
+    pool = MixNodePool.new(PeerStore.new())
+    nodes =
+      MixNodeInfo.generateRandomMany(MaxPathLength, rng()).mapIt(it.toMixPubInfo())
+    pool.add(nodes)
+    selector = PathSelector.new(pool, rng()).get()
+    request = PathRequest(purpose: PathPurpose.Forward)
+
+  test "forward requests need no endpoint at any supported length":
+    for length in MinPathLength .. MaxPathLength:
+      check PathSelector.new(pool, rng(), length).get().selectPath(request).isOk
+
+  test "reply and cover requests need an endpoint":
+    for purpose in [PathPurpose.Surb, PathPurpose.Cover]:
+      request = PathRequest(purpose: purpose)
+      check selector.selectPath(request).error.message ==
+        "reply and cover paths need an endpoint"
+      request.endpoint = Opt.some(nodes[0])
+      check selector.selectPath(request).isOk
+
+  test "an endpoint cannot be excluded from its own path":
+    request.endpoint = Opt.some(nodes[0])
+    # Only the first hop is filtered here, so this does not conflict.
+    request.excludedFirstHop.incl(nodes[0].peerId)
+    check selector.selectPath(request).isOk
+    request.excluded.incl(nodes[0].peerId)
+    check selector.selectPath(request).error.message == "endpoint is excluded"
+
+  test "unsupported selector lengths are rejected":
+    for length in [-1, 0, 1, MinPathLength - 1, MaxPathLength + 1]:
+      let unsupported =
+        SuppliedPathSelector(nodePool: pool, length: length, exactLength: true)
+      let outcome = unsupported.selectPath(request)
+      require outcome.isErr
+      check outcome.error.message == "unsupported path length"
+      check outcome.error.kind == PathSelectionErrorKind.InvalidSelector
+      # The request is refused before the selector is asked for a path.
+      check unsupported.calls == 0
+
+  test "an endpoint needs a mix key and an encodable address":
+    var invalid = nodes[0]
+    invalid.mixPubKey = default(typeof(invalid.mixPubKey))
+    request.endpoint = Opt.some(invalid)
+    let missingKey = selector.selectPath(request)
+    require missingKey.isErr
+    check missingKey.error.message == "unusable endpoint"
+
+    invalid = nodes[0]
+    invalid.multiAddr = MultiAddress.init("/ip6/::1/tcp/4242").get()
+    request.endpoint = Opt.some(invalid)
+    let unsupportedAddress = selector.selectPath(request)
+    require unsupportedAddress.isErr
+    check unsupportedAddress.error.message == "unusable endpoint"
 
 suite "Path selector boundary":
   var
@@ -236,24 +254,28 @@ suite "Path selector boundary":
     check selector.selectPath(request).error.message == selector.failure
 
 suite "Random selector request handling":
-  test "a draw reserves only its successful choice across overlapping candidate lists":
+  test "a draw skips used, excluded and unknown identities and leaves them for later hops":
     let pool = MixNodePool.new(PeerStore.new())
     let nodes = MixNodeInfo.generateRandomMany(4, rng()).mapIt(it.toMixPubInfo())
     pool.add(nodes[0 .. 2]) # The fourth ID has no usable record.
     let allIds = nodes.mapIt(it.peerId)
-    var reserved = [nodes[0].peerId].toHashSet
-    let excludedHere = [nodes[2].peerId].toHashSet
-
-    var first = allIds
-    check pool.drawPoolNode(rng(), first, reserved, excludedHere).get().info == nodes[1]
-    check reserved == [nodes[0].peerId, nodes[1].peerId].toHashSet
-
-    var second = allIds
-    check pool.drawPoolNode(rng(), second, reserved).get().info == nodes[2]
-    var last = allIds
-    check pool.drawPoolNode(rng(), last, reserved).error.message ==
-      "not enough usable mix nodes"
-    check reserved == nodes[0 .. 2].mapIt(it.peerId).toHashSet
+    # Both hops draw from the same list. The first cannot use the third node.
+    let hops = [randomHopFrom(allIds, excluded = @[allIds[2]]), randomHopFrom(allIds)]
+    let selector = PathSelector.new(pool, rng(), hops = hops).get()
+    var request =
+      PathRequest(purpose: PathPurpose.Forward, endpoint: Opt.some(nodes[0]))
+    # The endpoint is taken and the fourth ID is unknown, so only one node
+    # fits each hop. The node excluded at the first hop is still used at the second.
+    for _ in 0 ..< 10:
+      check selector.selectPath(request).get().infos == @[nodes[1], nodes[2], nodes[0]]
+    # With the only fitting node forbidden by the request, the candidates run out.
+    request.excluded.incl(allIds[1])
+    let outcome = selector.selectPath(request)
+    check outcome.error.message == "not enough usable mix nodes"
+    check outcome.error.kind == PathSelectionErrorKind.PoolShortage
+    # A failed request does not consume anything from the selector.
+    request.excluded.excl(allIds[1])
+    check selector.selectPath(request).isOk
 
   test "SURB selection resolves only the drawn pool hops":
     var addressChecks = 0
@@ -810,7 +832,7 @@ method samplePath(
   selector.requests.add(request)
   if request.purpose == PathPurpose.Forward and selector.forwardPath.len > 0:
     return ok(selector.forwardPath.toHops())
-  err(invalidSelector("test selector invoked"))
+  err(selectorFault("test selector invoked"))
 
 suite "Mix path selection integration":
   var
