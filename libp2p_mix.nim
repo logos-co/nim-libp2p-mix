@@ -4,7 +4,7 @@
 import
   ./libp2p_mix/[
     mix_protocol, mix_node, entry_connection, exit_layer, spam_protection,
-    delay_strategy, pool, key_rotation, path_selection, session_path_selection,
+    delay_strategy, pool, key_rotation, path_selection,
   ]
 import libp2p/stream/connection
 import chronos
@@ -76,8 +76,9 @@ export SpamProtectionDelayStrategy
 
 # Path selection exports
 export MinPathLength, DefaultPathLength, MaxPathLength
-export PathSelector, RandomPathSelector, SessionPathSelector, pathLength
-export SessionHop, randomHop, sampledHop, sampledHopFrom, explicitHop
+export PathSelector, pathLength
+export HopDescription, randomHop, randomHopFrom, sampledHop, sampledHopFrom
+export explicitHop
 export SessionProfile, SessionSelectorParams, params
 export PathSelectionError, PathSelectionErrorKind
 export defaultPathSelector, coverPathSelector

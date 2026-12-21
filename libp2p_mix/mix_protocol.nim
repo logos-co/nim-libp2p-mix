@@ -89,7 +89,8 @@ type
     relayPool: MixNodePool
     defaultSelector: PathSelector
       ## Shared by sends and SURB creation when no selector is supplied.
-      ## Initially random with DefaultPathLength; session selectors stay caller-owned.
+      ## Initially every hop a fresh draw, with DefaultPathLength. Selectors
+      ## that retain candidate sets stay caller-owned.
     coverSelector: PathSelector
       ## Separate shared selector matching the cover strategy's configured length.
     tagManager: TagManager
@@ -159,8 +160,8 @@ proc setCoverPathSelector*(
     mixProto: MixProtocol, selector: PathSelector
 ): Result[void, string] =
   ## Replace the selector for cover packets. Cover loops then have the
-  ## selector's length, and a session selector routes them through its retained
-  ## sets.
+  ## selector's length, and a selector with retained sets routes them through
+  ## those sets.
   ##
   ## The cover strategy keeps the emission rate of its own configured length. A
   ## longer selector therefore uses more forwarding slots across the network
@@ -1371,7 +1372,7 @@ proc createSurb*(
   ## Convenience overload for a random return path of the requested length.
   ?validatePathLength(pathLength)
   mixProto.createSurb(
-    destination, RandomPathSelector.new(mixProto.nodePool, mixProto.rng, pathLength)
+    destination, PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength)
   )
 
 proc sendLocal(
@@ -1626,7 +1627,7 @@ proc anonymizeLocalProtocolSend*(
     codec,
     destination,
     numSurbs,
-    RandomPathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
+    PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
   )
 
 proc send*(
@@ -1705,7 +1706,7 @@ proc send*(
     destination,
     service,
     move(payload),
-    RandomPathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
+    PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
   )
 
 proc send*(
@@ -1721,7 +1722,7 @@ proc send*(
     destination,
     service,
     move(payload),
-    RandomPathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
+    PathSelector.new(mixProto.nodePool, mixProto.rng, pathLength),
   )
 
 proc sendWithSurb*(
@@ -2150,12 +2151,12 @@ proc init*(
   mixProto.switch = switch
   mixProto.rng = switch.rng
   mixProto.relayPool = MixNodePool.new(switch.peerStore, hopAddressPolicy, maxRecordAge)
-  mixProto.defaultSelector = RandomPathSelector.new(mixProto.nodePool, mixProto.rng)
+  mixProto.defaultSelector = PathSelector.new(mixProto.nodePool, mixProto.rng)
   var coverPathLength = DefaultPathLength
   if coverTraffic.isSome:
     coverPathLength = coverTraffic.get().pathLength
   mixProto.coverSelector =
-    RandomPathSelector.new(mixProto.nodePool, mixProto.rng, coverPathLength)
+    PathSelector.new(mixProto.nodePool, mixProto.rng, coverPathLength)
   mixProto.tagManager = tagManager
   mixProto.keyRing = keyRing
   mixProto.surbStore = store

@@ -117,8 +117,8 @@ let response = await conn.readLp(maxBytes)
 
 For a complete worked example, see [`examples/mix_ping.nim`](examples/mix_ping.nim).
 
-For caller-owned session selectors reused across `send` and `createSurb`, see
-the runnable [session path selection example](examples/session_paths.nim).
+For a caller-owned selector with retained candidate sets, reused across `send`
+and `createSurb`, see the runnable [session paths example](examples/session_paths.nim).
 
 ### Hop address policy
 
