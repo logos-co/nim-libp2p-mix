@@ -253,13 +253,17 @@ suite "Mix Protocol - Node Failures":
     await conn.writeLp(@[1.byte, 2, 3])
     discard await destProto.receivedMessages.get().wait(10.seconds)
     check sender.surbCredsLen == 2
+    let timeoutsBefore = mix_reply_timeouts.value()
 
     # libp2p convention: a timeout surfaces as end-of-stream, not a distinct
     # error type, so existing protocol code needs no mix-specific handling.
     expect LPStreamEOFError:
       discard await conn.readLp(1024).wait(10.seconds)
 
-    check sender.surbCredsLen == 0
+    # A node without cover traffic counts the timeout.
+    check:
+      sender.surbCredsLen == 0
+      mix_reply_timeouts.value() == timeoutsBefore + 1
 
   asyncTest "default reply connection uses one SURB, releases on close, and refuses a second write":
     ## Prompt reclamation well inside the store TTL, plus the single-exchange
@@ -426,7 +430,7 @@ suite "Mix Protocol - Node Failures":
       discard await nrProto.receivedMessages.get().wait(5.seconds)
       await conn.close()
 
-      let cover = await sender.buildCoverPacket()
+      let cover = await sender.buildLoopPacket()
       check cover.isOk
 
   asyncTest "the pool size check does not count a destination with no hop address":
@@ -520,7 +524,7 @@ suite "Mix Protocol - Node Failures":
     discard sender.addUnusableMember()
     let lowPoolBefore = errorCount("Cover", "LOW_MIX_POOL")
 
-    let cover = await sender.buildCoverPacket()
+    let cover = await sender.buildLoopPacket()
     check:
       cover.isErr
       errorCount("Cover", "LOW_MIX_POOL") == lowPoolBefore + 1
@@ -531,7 +535,7 @@ suite "Mix Protocol - Node Failures":
     let sender = nodes[0]
     let lowPoolBefore = errorCount("Cover", "LOW_MIX_POOL")
 
-    let cover = await sender.buildCoverPacket()
+    let cover = await sender.buildLoopPacket()
     check:
       cover.isErr
       errorCount("Cover", "LOW_MIX_POOL") == lowPoolBefore + 1
@@ -581,7 +585,7 @@ suite "Mix Protocol - Node Failures":
       ),
       0,
     )
-    discard await node.buildCoverPacket()
+    discard await node.buildLoopPacket()
     check mix_pool_size.value == 2
 
   asyncTest "a node with the public hop address policy has no usable peer on the local host":

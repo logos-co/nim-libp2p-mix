@@ -3,1058 +3,1258 @@
 
 {.used.}
 
+import std/[importutils, sequtils, tables]
+from std/os import sleep
 import chronos
-import metrics, results
-import libp2p_mix/[cover_traffic, mix_metrics, serialization, spam_protection]
+import results
+import libp2p_mix/cover_traffic {.all.}
+import libp2p_mix/[serialization, sphinx]
 import libp2p/[multiaddress, peerid]
 import libp2p/crypto/[crypto, secp]
 import ./tools/[unittest, crypto]
+import ./utils
+
+privateAccess(PoissonRateCoverTraffic)
+privateAccess(SlotPool)
+privateAccess(SlotClaim)
 
 proc makePeerInfo(): (PeerId, MultiAddress) =
   let kp = SkKeyPair.random(rng())
   let pubKeyProto = PublicKey(scheme: Secp256k1, skkey: kp.pubkey)
   let pid = PeerId.init(pubKeyProto).expect("PeerId init")
-  let ma = MultiAddress.init("/ip4/127.0.0.1/tcp/5000").tryGet()
+  let ma = MultiAddress.init("/ip4/127.0.0.1/tcp/5000").expect("valid multiaddress")
   (pid, ma)
 
-proc mockBuildCoverPacket(): BuildCoverPacketProc =
+proc makeReady(
+    payload: seq[byte], recordsStaleAt: Opt[Moment] = Opt.none(Moment)
+): ReadyPacket =
   let (pid, ma) = makePeerInfo()
-  return proc(
-      epoch: uint64
-  ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-    return ok(
-      CoverPacketBuild(
-        packet: newSeq[byte](PacketSize),
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x42.byte],
-      )
-    )
+  ReadyPacket(
+    packet: payload,
+    firstHopPeerId: pid,
+    firstHopAddr: ma,
+    recordsStaleAt: recordsStaleAt,
+  )
 
-proc mockBuildCoverPacketNoToken(): BuildCoverPacketProc =
-  ## A build with no proof, as for a provider that proves cover at transmission.
-  let (pid, ma) = makePeerInfo()
-  return proc(
-      epoch: uint64
-  ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-    return ok(
-      CoverPacketBuild(
-        packet: newSeq[byte](PacketSize), firstHopPeerId: pid, firstHopAddr: ma
-      )
-    )
+proc mockBuildLoop(
+    builds: ref int = nil,
+    recordsStaleAt: Opt[Moment] = Opt.none(Moment),
+    payload: seq[byte] = newSeq[byte](PacketSize),
+): BuildLoopProc =
+  let ready = makeReady(payload, recordsStaleAt)
+  return proc(): Future[Result[ReadyPacket, string]] {.
+      async: (raises: [CancelledError])
+  .} =
+    if not builds.isNil:
+      inc builds[]
+    return ok(ready)
 
-proc mockProofAtSend(proved: AsyncEvent): GenerateAndAppendCoverProofProc =
-  ## Proves at transmission with the token 0x55, and fires `proved`.
-  return proc(
-      packet: seq[byte], epoch: uint64
-  ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-    proved.fire()
-    return ok(CoverProofResult(packet: packet, proofToken: @[0x55.byte]))
-
-proc mockPendingProofAtSend(started: AsyncEvent): GenerateAndAppendCoverProofProc =
-  ## Starts a proof at transmission that never finishes, and fires `started`.
-  return proc(
-      packet: seq[byte], epoch: uint64
-  ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-    started.fire()
-    await newAsyncEvent().wait()
-    return ok(CoverProofResult(packet: packet, proofToken: @[0x55.byte]))
-
-proc mockGatedProofAtSend(started, gate: AsyncEvent): GenerateAndAppendCoverProofProc =
-  ## Starts a proof at transmission, fires `started`, and finishes with the token
-  ## 0x66 when `gate` fires.
-  return proc(
-      packet: seq[byte], epoch: uint64
-  ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-    started.fire()
-    await gate.wait()
-    return ok(CoverProofResult(packet: packet, proofToken: @[0x66.byte]))
-
-proc mockBuildCoverPacketFailing(): BuildCoverPacketProc =
-  return proc(
-      epoch: uint64
-  ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
+proc mockBuildLoopFailing(): BuildLoopProc =
+  return proc(): Future[Result[ReadyPacket, string]] {.
+      async: (raises: [CancelledError])
+  .} =
     return err("mock build failure")
 
-proc mockSendCoverPacket(sentPackets: ref seq[seq[byte]]): SendCoverPacketProc =
-  return proc(
-      peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-  ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-    sentPackets[].add(packet)
-    return ok()
+proc mockRebuild(ready: ReadyPacket, rebuilds: ref int = nil): RebuildProc =
+  ## Builds `ready`, and counts its calls in `rebuilds` if set.
+  return proc(): Result[ReadyPacket, string] {.raises: [].} =
+    if not rebuilds.isNil:
+      inc rebuilds[]
+    ok(ready)
 
-proc mockReclaimProofToken(reclaimed: ref seq[seq[byte]]): ReclaimProofTokenProc =
-  return proc(token: seq[byte]) {.gcsafe, raises: [].} =
-    reclaimed[].add(token)
+proc mockRebuildFailing(): RebuildProc =
+  return proc(): Result[ReadyPacket, string] {.raises: [].} =
+    err("mock build failure")
 
-proc mockSendCoverPacketFailing(): SendCoverPacketProc =
+proc countingProver(
+    proofs: ref int, failures: ref int = nil
+): GenerateAndAppendProofProc =
+  ## Counts the proofs it makes. While `failures` is above zero, each call fails
+  ## and decrements it.
   return proc(
-      peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-  ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-    return err("mock send failure")
+      packet: seq[byte], epoch: uint64
+  ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+    if failures.isNil or failures[] == 0:
+      proofs[] += 1
+      return ok(packet)
+    failures[] = failures[] - 1
+    return err("mock proof failure")
+
+func atLeast(count: ref int, n: int): bool =
+  ## Whether `count` has reached `n`.
+  # Bound to a local first: `count[] >= n` crashes the Nim 2.2.4 and 2.2.6
+  # compilers.
+  let value = count[]
+  value >= n
+
+proc gatedProver(
+    gate: AsyncEvent, proofs: ref int, cancelled: ref bool = nil
+): GenerateAndAppendProofProc =
+  ## Proves each packet once `gate` fires, and counts the proofs. Sets
+  ## `cancelled`, if given, when a proof is cancelled while it waits.
+  return proc(
+      packet: seq[byte], epoch: uint64
+  ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+    try:
+      await gate.wait()
+    except CancelledError as e:
+      if not cancelled.isNil:
+        cancelled[] = true
+      raise e
+    proofs[] += 1
+    return ok(packet)
+
+proc newFastClock(): PoissonRateCoverTraffic =
+  ## A clock with a 5 ms tick mean, in epoch 1. Its share of 333 ticks lasts
+  ## the length of a test. The epoch never advances; its 50 ms length only
+  ## keeps the tick mean within the share, so the constructor does not warn.
+  let ct = PoissonRateCoverTraffic.new(
+    rng = rng(),
+    totalSlots = 1000,
+    baseSlots = 1000,
+    epochDuration = 50.milliseconds,
+    tickMean = 5.milliseconds,
+  )
+  ct.supplyTarget = 0
+  ct.useExternalEpochs()
+  ct.setProofGenerator(passThroughProver())
+  ct.onEpochChange(1)
+  ct
+
+proc gatedBuildLoop(
+    gate: AsyncEvent, calls: ref int, ready: ReadyPacket
+): BuildLoopProc =
+  ## Builds `ready` once `gate` fires.
+  return proc(): Future[Result[ReadyPacket, string]] {.
+      async: (raises: [CancelledError])
+  .} =
+    inc calls[]
+    await gate.wait()
+    return ok(ready)
+
+proc gatedSendPacket(gate: AsyncEvent, calls: ref int = nil): SendPacketProc =
+  ## Reports the packet sent once `gate` fires, and counts its calls in `calls`
+  ## if set.
+  return proc(
+      ready: ReadyPacket, proved: seq[byte]
+  ): Future[SendOutcome] {.async: (raises: [CancelledError]).} =
+    if not calls.isNil:
+      inc calls[]
+    await gate.wait()
+    return Sent
 
 suite "SlotPool":
-  test "exhaustion returns false for both claim types":
-    let pool = SlotPool.new(2)
-    check pool.claimSlot().success == true
-    check pool.claimSlotForCover() == true
-    check pool.claimSlot().success == false
-    check pool.claimSlotForCover() == false
-
-  test "unclaimSlot refunds a claim from the current epoch":
-    let pool = SlotPool.new(2)
-    pool.beginEpoch(1)
-    discard pool.claimSlot()
-    pool.unclaimSlot(claimEpoch = 1)
-    check pool.nonCoverClaimed == 0
-    pool.unclaimSlot(claimEpoch = 1)
-    check pool.nonCoverClaimed == 0
-
-  test "unclaimSlot ignores a claim from an earlier epoch":
-    let pool = SlotPool.new(2)
-    pool.beginEpoch(1)
-    discard pool.claimSlot()
-    pool.beginEpoch(2)
-    discard pool.claimSlot()
-    pool.unclaimSlot(claimEpoch = 1)
-    check pool.nonCoverClaimed == 1
-
-  test "beginEpoch refills pool and clears stale packets":
-    let pool = SlotPool.new(10)
-    let (pid, ma) = makePeerInfo()
-    discard pool.claimSlot()
-    discard pool.claimSlotForCover()
-    pool.addPacket(
-      CoverPacket(packet: @[1.byte], firstHopPeerId: pid, firstHopAddr: ma)
-    )
-    pool.beginEpoch(42)
+  test "origination share is floor(R_base / L)":
     check:
-      pool.epoch == 42
-      pool.availableSlots == 10
-      pool.coverClaimed == 0
-      pool.nonCoverClaimed == 0
-      pool.queuedCount == 0 # Stale packets cleared on epoch change
+      originationShareFor(100) == 33
+      originationShareFor(101) == 33
+      originationShareFor(102) == 34
+      originationShareFor(PathLength) == 1
 
-  test "claimSlot takes free slots before reclaiming queued cover":
-    let pool = SlotPool.new(3)
-    let (pid, ma) = makePeerInfo()
-    pool.addPacket(
-      CoverPacket(
-        packet: @[0xAA.byte],
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x01.byte],
-      )
-    )
-    pool.addPacket(
-      CoverPacket(
-        packet: @[0xBB.byte],
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x02.byte],
-      )
-    )
-    # One free slot (3 available, 2 committed to the queue): no discard
-    let c1 = pool.claimSlot()
-    check c1.success == true
-    check c1.reclaimedToken.len == 0
-    check pool.queuedCount == 2
-    # No free slots left: the queue head is discarded and its token returned
-    let c2 = pool.claimSlot()
-    check c2.success == true
-    check c2.reclaimedToken == @[0x01.byte]
-    check pool.queuedCount == 1
-    check pool.dequeue().get().packet == @[0xBB.byte]
-
-  test "addPacket fails when no free slot backs it":
-    let pool = SlotPool.new(2)
-    let (pid, ma) = makePeerInfo()
-    let pkt = CoverPacket(packet: @[0xCC.byte], firstHopPeerId: pid, firstHopAddr: ma)
-    check pool.addPacket(pkt) == true
-    check pool.addPacket(pkt) == true
-    check pool.addPacket(pkt) == false # queue may not exceed available slots
-    check pool.queuedCount == 2
-
-  test "mixed traffic draws from same pool":
-    let pool = SlotPool.new(3)
-    check pool.claimSlot().success == true
-    check pool.claimSlotForCover() == true
-    check pool.claimSlot().success == true
-    check pool.claimSlot().success == false
-    check pool.claimSlotForCover() == false
+  test "ticks and forwards count against their own shares":
+    let pool = SlotPool.new(totalSlots = 6, originationShare = 2)
+    pool.resetEpoch(1)
     check:
-      pool.nonCoverClaimed == 2
-      pool.coverClaimed == 1
+      pool.claimSlot(Tick) == Opt.some(SlotClaim(kind: Tick, epoch: 1))
+      pool.claimSlot(Forward) == Opt.some(SlotClaim(kind: Forward, epoch: 1))
+      pool.claimSlot(Tick).isSome
+      pool.claimSlot(Tick).isNone
+      pool.claimSlot(Forward).isSome
+      pool.claimSlot(Forward).isSome
+      pool.claimSlot(Forward).isSome
+      pool.claimSlot(Forward).isNone
+      pool.availableSlots(Tick) == 0
+      pool.availableSlots(Forward) == 0
 
-suite "ConstantRateCoverTraffic cover_rate_fraction":
-  test "emissionInterval follows ((1+L)*P)/(f*R) formula":
-    # L=3, P=100s, R=100:
-    #   f=1.0 → 400s / 100 = 4s
-    #   f=0.5 → 400s / 50 = 8s (2× the f=1.0 interval)
-    #   f=0.7 (default) → between the two; exact value depends on
-    #     platform float-to-int rounding of 100.0 * 0.7.
-    let ctFull = ConstantRateCoverTraffic.new(
-      totalSlots = 100, epochDuration = 100.seconds, coverRateFraction = 1.0
-    )
-    let ctDefault =
-      ConstantRateCoverTraffic.new(totalSlots = 100, epochDuration = 100.seconds)
-    let ctHalf = ConstantRateCoverTraffic.new(
-      totalSlots = 100, epochDuration = 100.seconds, coverRateFraction = 0.5
-    )
+  test "an exhausted share does not borrow from the other":
+    let pool = SlotPool.new(totalSlots = 4, originationShare = 1)
+    pool.resetEpoch(1)
+    for _ in 0 ..< 3:
+      check pool.claimSlot(Forward).isSome
     check:
-      ctFull.emissionInterval == 4.seconds
-      ctHalf.emissionInterval == 8.seconds
-      ctHalf.emissionInterval == ctFull.emissionInterval * 2
-      ctFull.emissionInterval < ctDefault.emissionInterval
-      ctDefault.emissionInterval < ctHalf.emissionInterval
+      pool.claimSlot(Forward).isNone
+      pool.availableSlots(Tick) == 1
+      pool.claimSlot(Tick).isSome
 
-  test "precomputeBatchSize respects cover_rate_fraction":
-    let ctFull = ConstantRateCoverTraffic.new(
-      totalSlots = 100,
-      epochDuration = 60.seconds,
-      coverRateFraction = 1.0,
-      enablePrecomputation = true,
-    )
-    let ctDefault = ConstantRateCoverTraffic.new(
-      totalSlots = 100, epochDuration = 60.seconds, enablePrecomputation = true
-    )
-    check ctFull.precomputeBatchSize >= ctDefault.precomputeBatchSize
+  test "a returned slot is free for a claim of the same kind":
+    let pool = SlotPool.new(totalSlots = 2, originationShare = 1)
+    pool.resetEpoch(1)
+    let tick = pool.claimSlot(Tick).expect("tick slot")
+    let forward = pool.claimSlot(Forward).expect("forward slot")
+    pool.returnSlot(tick)
+    pool.returnSlot(forward)
+    check:
+      pool.claimSlot(Tick).isSome
+      pool.claimSlot(Forward).isSome
 
-  test "precomputeBatchSize rejects negative values":
+  test "a slot from an earlier epoch is not returned":
+    let pool = SlotPool.new(totalSlots = 2, originationShare = 1)
+    pool.resetEpoch(1)
+    let tick = pool.claimSlot(Tick).expect("tick slot")
+    pool.resetEpoch(2)
+    discard pool.claimSlot(Tick)
+    pool.returnSlot(tick)
+    check pool.claimSlot(Tick).isNone
+
+  test "an earlier epoch keeps the current epoch and its counts":
+    let pool = SlotPool.new(totalSlots = 3, originationShare = 1)
+    pool.resetEpoch(2)
+    discard pool.claimSlot(Tick)
+    discard pool.claimSlot(Forward)
+    pool.resetEpoch(1)
+    check:
+      pool.epoch == 2
+      pool.availableSlots(Tick) == 0
+      pool.availableSlots(Forward) == 1
+
+  test "a new slot total changes the forwarding share at the next epoch":
+    let pool = SlotPool.new(totalSlots = 3, originationShare = 1)
+    pool.resetEpoch(1)
+    pool.setNextTotalSlots(6)
+    pool.resetEpoch(1)
+    check:
+      pool.totalSlots == 3
+      pool.availableSlots(Forward) == 2
+    pool.resetEpoch(2)
+    check:
+      pool.totalSlots == 6
+      pool.availableSlots(Forward) == 5
+      pool.availableSlots(Tick) == 1
+
+  test "a repeated announcement of the current epoch keeps the counts":
+    let pool = SlotPool.new(totalSlots = 2, originationShare = 1)
+    pool.resetEpoch(1)
+    discard pool.claimSlot(Tick)
+    pool.resetEpoch(1)
+    check:
+      pool.availableSlots(Tick) == 0
+      pool.claimSlot(Tick).isNone
+
+  test "epoch change resets both counts":
+    let pool = SlotPool.new(totalSlots = 3, originationShare = 1)
+    pool.resetEpoch(1)
+    discard pool.claimSlot(Tick)
+    discard pool.claimSlot(Forward)
+    pool.resetEpoch(2)
+    check:
+      pool.epoch == 2
+      pool.availableSlots(Tick) == 1
+      pool.availableSlots(Forward) == 2
+      pool.claimSlot(Tick) == Opt.some(SlotClaim(kind: Tick, epoch: 2))
+
+  test "invalid configurations are rejected":
     expect AssertionDefect:
-      discard ConstantRateCoverTraffic.new(totalSlots = 10, precomputeBatchSize = -1)
+      discard SlotPool.new(totalSlots = 0, originationShare = 0)
+    expect AssertionDefect:
+      discard SlotPool.new(totalSlots = 2, originationShare = 3)
+    expect AssertionDefect:
+      discard originationShareFor(PathLength - 1)
 
-  test "cover_rate_fraction range validation":
-    # Valid boundary and interior values
-    check ConstantRateCoverTraffic.new(totalSlots = 10, coverRateFraction = 1.0).coverRateFraction ==
-      1.0
-    check ConstantRateCoverTraffic.new(totalSlots = 10, coverRateFraction = 0.5).coverRateFraction ==
-      0.5
-    # Invalid: <= 0 or > 1 must be rejected
-    for invalid in [0.0, -0.1, 1.01, 2.0]:
-      expect AssertionDefect:
-        discard
-          ConstantRateCoverTraffic.new(totalSlots = 10, coverRateFraction = invalid)
+suite "Tick mean derivation":
+  test "spec example: share 33 over 10 s admits 21 ticks per epoch":
+    ## Mix Cover Traffic spec §7: R_base = 100, L = 3, P = 10 s, ε_silent = 0.01.
+    check:
+      maxMeanTicksPerEpoch(33, DefaultSilentEpochTolerance) == 21
 
-  test "small cover_rate_fraction still yields at least 1 slot":
-    # With R=10 and f=0.05, f*R = 0.5 → rounds to 0, clamp to 1
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 4.seconds, coverRateFraction = 0.05
-    )
-    # emissionInterval = 4s * 4 / 1 = 16s
-    check ct.emissionInterval == 16.seconds
+  test "a share above the floating-point range of exp(-mean) is derived":
+    ## `exp(-mean)` underflows for a mean above about 745. With share 1000 the
+    ## Poisson tail bound puts the mean tick count about 2.33 standard
+    ## deviations below 1000.
+    check maxMeanTicksPerEpoch(1000, DefaultSilentEpochTolerance) == 928
 
-suite "ConstantRateCoverTraffic":
-  test "emission sends packet and claims slot":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
+  test "the derived tick count is the largest one the tolerance admits":
+    ## Pr[Poisson(79) > 100] <= 0.01 < Pr[Poisson(80) > 100].
+    check:
+      maxMeanTicksPerEpoch(4, DefaultSilentEpochTolerance) == 1
+      maxMeanTicksPerEpoch(100, DefaultSilentEpochTolerance) == 79
 
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.onEpochChange(1)
+  test "a share too small for any tick rate is reported":
+    check maxMeanTicksPerEpoch(3, DefaultSilentEpochTolerance) == 0
+    # A share of floor(9 / 3) = 3 admits no tick.
+    expect AssertionDefect:
+      discard PoissonRateCoverTraffic.new(rng = rng(), totalSlots = 9, baseSlots = 9)
 
-    waitFor ct.emitCoverPacket()
-    check sentPackets[].len == 1
-    check ct.slotPool.coverClaimed == 1
+  test "default clock uses the derived tick mean, queue limit and supply target":
+    ## 21 ticks per epoch (Mix Cover Traffic spec §7), and a supply of 32, the
+    ## smallest count that 21 Poisson ticks exceed with probability at most
+    ## 0.01: Pr[Poisson(21) > 32] = 0.009, Pr[Poisson(21) > 31] = 0.015.
+    let ct = PoissonRateCoverTraffic.new(rng = rng())
+    check:
+      ct.slotPool.originationShare == 33
+      ct.slotPool.forwardingShare == 67
+      ct.tickMean == DefaultEpochDuration div 21
+      ct.queueLimit == 21
+      ct.supplyTarget == 32
 
-  test "emission stops when exhausted, resumes after epoch change":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
+  test "the supply target comes from the tick mean, not the origination share":
+    ## Pr[Poisson(10) > 18] = 0.007, Pr[Poisson(10) > 17] = 0.014, so 10 ticks
+    ## per epoch hold a supply of 18, well below the share of 33.
+    let ct = PoissonRateCoverTraffic.new(rng = rng(), tickMean = 1.seconds)
+    check ct.supplyTarget == 18
 
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 1, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.onEpochChange(1)
-
-    waitFor ct.emitCoverPacket()
-    check sentPackets[].len == 1
-
-    waitFor ct.emitCoverPacket()
-    check sentPackets[].len == 1
-
-    ct.onEpochChange(2)
-    waitFor ct.emitCoverPacket()
-    check sentPackets[].len == 2
-
-  test "build failure does not crash emission and returns slot":
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(mockBuildCoverPacketFailing())
-    ct.setCoverPacketSender(mockSendCoverPacket(new seq[seq[byte]]))
-    ct.onEpochChange(1)
-
-    waitFor ct.emitCoverPacket()
-    check ct.slotPool.coverClaimed == 0 # Slot returned on build failure
-
-  test "send failure does not crash emission":
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacketFailing())
-    ct.onEpochChange(1)
-
-    waitFor ct.emitCoverPacket()
-    check ct.slotPool.coverClaimed == 1
-
-  asyncTest "pre-send delay is applied before emission":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
-
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        Delay(60)
-    )
-    ct.onEpochChange(1)
-
-    let start = Moment.now()
-    await ct.emitCoverPacket()
-    check (Moment.now() - start) >= 60.milliseconds
-    check sentPackets[].len == 1
-
-  asyncTest "on-demand hold overlaps proof generation":
-    ## Sequential hold+build would be ~160ms; overlapped is ~max(80,80).
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
-    let (pid, ma) = makePeerInfo()
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(
-      proc(
-          epoch: uint64
-      ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-        await sleepAsync(80.milliseconds)
-        return ok(
-          CoverPacketBuild(
-            packet: newSeq[byte](PacketSize),
-            firstHopPeerId: pid,
-            firstHopAddr: ma,
-            proofToken: @[0x42.byte],
-          )
-        )
-    )
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        Delay(80)
-    )
-    ct.onEpochChange(1)
-
-    let start = Moment.now()
-    await ct.emitCoverPacket()
-    let elapsed = Moment.now() - start
-    check elapsed >= 80.milliseconds
-    check elapsed < 140.milliseconds
-    check sentPackets[].len == 1
-
-  asyncTest "packet held across epoch boundary is discarded":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
-    let holdStarted = newAsyncEvent()
-
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, epochDuration = 1.seconds)
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        holdStarted.fire()
-        Delay(100)
-    )
-    ct.onEpochChange(1)
-
-    var reclaimed: seq[seq[byte]]
-    ct.setProofTokenReclaimer(
-      proc(token: seq[byte]) {.gcsafe, raises: [].} =
-        reclaimed.add(token)
-    )
-
-    let fut = ct.emitCoverPacket()
-    await holdStarted.wait()
-    ct.onEpochChange(2)
-    await fut
-    check sentPackets[].len == 0
-    check reclaimed == @[@[0x42.byte]]
-
-  asyncTest "prebuilt packet held across epoch boundary reclaims its token":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
-    let holdStarted = newAsyncEvent()
-    let (pid, ma) = makePeerInfo()
-
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 1.seconds, enablePrecomputation = true
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        holdStarted.fire()
-        Delay(100)
-    )
-    ct.onEpochChange(1)
-    ct.slotPool.addPacket(
-      CoverPacket(
-        packet: @[0xAA.byte],
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x7A.byte],
+  test "the supply target lies between the mean tick count and the origination share":
+    ## Mix Cover Traffic spec §9.1.
+    for baseSlots in [12, 30, 100, 300, 1000]:
+      let ct = PoissonRateCoverTraffic.new(
+        rng = rng(), totalSlots = baseSlots, baseSlots = baseSlots
       )
-    )
+      let share = originationShareFor(baseSlots)
+      check:
+        ct.supplyTarget >= maxMeanTicksPerEpoch(share, DefaultSilentEpochTolerance)
+        ct.supplyTarget <= share
 
-    var reclaimed: seq[seq[byte]]
-    ct.setProofTokenReclaimer(
-      proc(token: seq[byte]) {.gcsafe, raises: [].} =
-        reclaimed.add(token)
+  test "sampled gaps are exponential with the tick mean":
+    let ct = PoissonRateCoverTraffic.new(
+      rng = rng(), epochDuration = 100.milliseconds, tickMean = 10.milliseconds
     )
+    const Samples = 10_000
+    var gaps: seq[Duration]
+    var total = ZeroDuration
+    for _ in 0 ..< Samples:
+      let gap = ct.sampleGap()
+      gaps.add(gap)
+      total += gap
+    let mean = float64(total.nanoseconds) / Samples
+    let below = gaps.countIt(float64(it.nanoseconds) < mean)
+    # Over 10,000 exponential gaps, the sample mean has a relative standard
+    # error of 1%, and the share below the sample mean is 1 - 1/e = 0.632 with
+    # a standard error of about 0.0031. Both bounds are about 5 standard
+    # errors.
+    check:
+      abs(mean / float64(ct.tickMean.nanoseconds) - 1.0) < 0.05
+      abs(below / Samples - 0.632) < 0.016
 
-    let fut = ct.emitCoverPacket()
-    await holdStarted.wait()
-    ct.onEpochChange(2)
-    await fut
-    check sentPackets[].len == 0
-    check reclaimed == @[@[0x7A.byte]]
+  test "a larger silent-epoch tolerance derives more ticks per epoch":
+    check:
+      maxMeanTicksPerEpoch(33, 0.1) >
+        maxMeanTicksPerEpoch(33, DefaultSilentEpochTolerance)
+      PoissonRateCoverTraffic.new(rng = rng(), silentEpochTolerance = 0.1).tickMean <
+        PoissonRateCoverTraffic.new(rng = rng()).tickMean
 
-  test "epoch change reclaims all queued proof tokens":
-    let (pid, ma) = makePeerInfo()
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 10, enablePrecomputation = true)
-    var reclaimed: seq[seq[byte]]
-    ct.setProofTokenReclaimer(
-      proc(token: seq[byte]) {.gcsafe, raises: [].} =
-        reclaimed.add(token)
-    )
-    ct.slotPool.addPacket(
-      CoverPacket(
-        packet: @[1.byte],
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x71.byte],
+  test "a nil rng is rejected":
+    expect AssertionDefect:
+      discard PoissonRateCoverTraffic.new(rng = nil)
+
+  test "a silent-epoch tolerance outside (0, 0.26) is rejected":
+    expect AssertionDefect:
+      discard PoissonRateCoverTraffic.new(rng = rng(), silentEpochTolerance = 0.26)
+    # With an explicit tick mean the tolerance only sets the warning, but it is
+    # still range-checked.
+    expect AssertionDefect:
+      discard PoissonRateCoverTraffic.new(
+        rng = rng(), tickMean = 1.seconds, silentEpochTolerance = 0.26
       )
-    )
-    ct.slotPool.addPacket(
-      CoverPacket(
-        packet: @[2.byte],
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x72.byte],
+    expect AssertionDefect:
+      discard PoissonRateCoverTraffic.new(
+        rng = rng(), tickMean = 1.seconds, silentEpochTolerance = 0.0
       )
-    )
+    expect AssertionDefect:
+      discard maxMeanTicksPerEpoch(33, 0.26)
+
+  test "stake-weighted R_node keeps the R_base origination share and tick mean":
+    ## The tick mean is the same on every node, whatever its R_node (Mix Cover
+    ## Traffic spec §7, §8.6).
+    let ct = PoissonRateCoverTraffic.new(rng = rng(), totalSlots = 400, baseSlots = 100)
+    let base =
+      PoissonRateCoverTraffic.new(rng = rng(), totalSlots = 100, baseSlots = 100)
+    check:
+      ct.slotPool.originationShare == 33
+      ct.slotPool.forwardingShare == 367
+      ct.tickMean == base.tickMean
+
+  test "R_node below R_base is rejected":
+    expect AssertionDefect:
+      discard PoissonRateCoverTraffic.new(rng = rng(), totalSlots = 50, baseSlots = 100)
+
+suite "PoissonRateCoverTraffic":
+  asyncTest "an idle tick emits a loop packet proved on an origination slot":
+    let sent = new seq[seq[byte]]
+    let proofs = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(countingProver(proofs))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    await ct.serveTick()
+    await ct.serveTick()
+    check:
+      sent[].len == 2
+      proofs[] == 2
+      ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare - 2
+
+  asyncTest "a waiting origination takes the tick instead of a loop":
+    let sent = new seq[seq[byte]]
+    let builds = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(builds))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let fut = ct.submit(makeReady(@[7.byte])).expect("submitted")
+    check:
+      not fut.finished
+      ct.queue.len == 1
+
+    await ct.serveTick()
+    check (await fut.wait(2.seconds)).isOk
+    check:
+      sent[] == @[@[7.byte]]
+      builds[] == 0
+
+  asyncTest "local messages are served in submission order":
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let first = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    let second = ct.submit(makeReady(@[2.byte])).expect("submitted")
+    await ct.serveTick()
+    check:
+      first.finished
+      not second.finished
+    await ct.serveTick()
+    check:
+      second.finished
+      sent[] == @[@[1.byte], @[2.byte]]
+
+  asyncTest "submissions are rejected when the queue is full":
+    let ct = newManualClock(queueLimit = 2, epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    check:
+      ct.submit(makeReady(@[1.byte])).isOk
+      ct.submit(makeReady(@[2.byte])).isOk
+    let rejected = ct.submit(makeReady(@[3.byte]))
+    check:
+      rejected.isErr
+      rejected.error == "Origination queue is full"
+
+  test "submissions are rejected while the clock is not running":
+    let ct = newManualClock()
+    let rejected = ct.submit(makeReady(@[1.byte]))
+    check:
+      rejected.isErr
+      rejected.error == "Origination clock is not running"
+
+  asyncTest "a tick past the origination share is silent":
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(totalSlots = PathLength, epoch = 1) # share = 1
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    await ct.serveTick()
+    check sent[].len == 1
+
+    # The queued message waits for a tick with a slot, and nothing is emitted.
+    let fut = ct.submit(makeReady(@[9.byte])).expect("submitted")
+    await ct.serveTick()
+    check:
+      sent[].len == 1
+      not fut.finished
+      ct.silentTicks == 1
 
     ct.onEpochChange(2)
+    await ct.serveTick()
+    check (await fut.wait(2.seconds)).isOk
+    check:
+      sent[][^1] == @[9.byte]
 
-    check reclaimed == @[@[0x71.byte], @[0x72.byte]]
-    check ct.slotPool.queuedCount == 0
+  asyncTest "a failed loop build keeps its slot without counting a silent tick":
+    let proofs = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoopFailing())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    ct.setProofGenerator(countingProver(proofs))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-  asyncTest "precompute epoch race reclaims the built proof token":
-    let buildGate = newAsyncEvent()
-    var buildPending = false
-    var reclaimed: seq[seq[byte]]
-    let (pid, ma) = makePeerInfo()
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10,
-      epochDuration = 1.seconds,
-      enablePrecomputation = true,
-      useInternalEpochTimer = false,
-    )
-    ct.setCoverPacketBuilder(
-      proc(
-          epoch: uint64
-      ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-        buildPending = true
-        await buildGate.wait()
-        return ok(
-          CoverPacketBuild(
-            packet: newSeq[byte](PacketSize),
-            firstHopPeerId: pid,
-            firstHopAddr: ma,
-            proofToken: @[0x7B.byte],
-          )
-        )
-    )
-    ct.setCoverPacketSender(mockSendCoverPacket(new seq[seq[byte]]))
-    ct.setProofTokenReclaimer(
-      proc(token: seq[byte]) {.gcsafe, raises: [].} =
-        reclaimed.add(token)
-    )
-    ct.onEpochChange(1)
+    await ct.serveTick()
+    check:
+      proofs[] == 0
+      ct.silentTicks == 0
+      ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare - 1
 
+  asyncTest "a loop whose proof fails leaves the tick silent and keeps its slot":
+    let sent = new seq[seq[byte]]
+    let proofs = new int
+    let failures = new int
+    failures[] = 1
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(countingProver(proofs, failures))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    await ct.serveTick()
+    check:
+      sent[].len == 0
+      proofs[] == 0
+      ct.silentTicks == 1
+      ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare - 1
+
+  asyncTest "the internal epoch timer goes on numbering after a restart":
+    let ct = PoissonRateCoverTraffic.new(
+      rng = rng(), epochDuration = 200.milliseconds, tickMean = 1.hours
+    )
+    ct.supplyTarget = 0
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    ct.setProofGenerator(passThroughProver())
     await ct.start()
     checkUntilTimeout:
-      buildPending
-    ct.onEpochChange(2)
-    buildGate.fire()
-    checkUntilTimeout:
-      reclaimed.len == 1
+      ct.slotPool.epoch >= 2
     await ct.stop()
-
-    check reclaimed == @[@[0x7B.byte]]
-
-  asyncTest "start and stop":
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 100.seconds, useInternalEpochTimer = false
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(new seq[seq[byte]]))
-    ct.onEpochChange(1)
-
+    let stoppedAt = ct.slotPool.epoch
     await ct.start()
-    check ct.isRunning == true
+    defer:
+      await ct.stop()
 
-    await ct.stop()
-    check ct.isRunning == false
+    # The first announcement after the restart comes one epoch later, well
+    # before a second one could hide a count restarted from zero.
+    checkUntilTimeout:
+      ct.slotPool.epoch != stoppedAt
+    check ct.slotPool.epoch > stoppedAt
 
-  asyncTest "completed emission is removed from pendingEmissions":
-    # interval = 100ms * (1+3) / 4 = 100ms
+  asyncTest "an origination whose proof fails fails and keeps its slot":
+    let sent = new seq[seq[byte]]
+    let proofs = new int
+    let failures = new int
+    failures[] = 1
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[0.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(countingProver(proofs, failures))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let fut = ct.submit(makeReady(@[5.byte])).expect("submitted")
+    await ct.serveTick()
+    let res = await fut.wait(2.seconds)
+    check:
+      res.isErr
+      res.error == "Failed to generate the DoS protection proof"
+      ct.queue.len == 0
+      ct.silentTicks == 1
+      sent[].len == 0
+      ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare - 1
+
+    # The prover recovers, and the next tick carries a loop.
+    await ct.serveTick()
+    check:
+      sent[] == @[@[0.byte]]
+      proofs[] == 1
+
+  asyncTest "a tick whose packet is not sent keeps its slot and fails its send":
+    let proofs = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]], NotSent))
+    ct.setProofGenerator(countingProver(proofs))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let fut = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    await ct.serveTick()
+    let res = await fut.wait(2.seconds)
+    check:
+      res.isErr
+      res.error == "Failed to send to the first hop"
+    await ct.serveTick()
+    check:
+      proofs[] == 2
+      ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare - 2
+
+  asyncTest "a slow first hop does not delay the next tick's proof":
     let gate = newAsyncEvent()
-    var first = true
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 4,
-      epochDuration = 100.milliseconds,
-      coverRateFraction = 1.0,
-      useInternalEpochTimer = false,
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(
+    let sends = new int
+    let proofs = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(gatedSendPacket(gate, sends))
+    ct.setProofGenerator(countingProver(proofs))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let first = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    check await ct.serveTick().withTimeout(2.seconds)
+    await ct.serveTick()
+    check:
+      proofs[] == 2
+      sends[] == 2
+      not first.finished
+    gate.fire()
+    check (await first.wait(2.seconds)).isOk
+    checkUntilTimeout:
+      ct.writes.len == 0
+
+  asyncTest "ticks that fire during a slow proof are all proved in fire order":
+    let gate = newAsyncEvent()
+    let proofs = new int
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[0.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(gatedProver(gate, proofs))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    var queued: seq[OriginationFuture]
+    for payload in 1'u8 .. 3'u8:
+      queued.add(ct.submit(makeReady(@[payload])).expect("submitted"))
+    # Four ticks fire as the clock would fire them. The first one's proof waits
+    # on the gate, and the other three wait behind it.
+    ct.pendingTicks += 4
+    ct.tickEvent.fire()
+    checkUntilTimeout:
+      ct.pendingTicks == 3
+    gate.fire()
+    checkUntilTimeout:
+      proofs[] == 4
+    for fut in queued:
+      check (await fut.wait(2.seconds)).isOk
+    check:
+      sent[] == @[@[1.byte], @[2.byte], @[3.byte], @[0.byte]]
+      ct.pendingTicks == 0
+
+  asyncTest "ticks due while the event loop is blocked still fire":
+    let proofs = new int
+    let ct = newFastClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    ct.setProofGenerator(countingProver(proofs))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    # Blocks the event loop for about 60 tick means.
+    sleep(300)
+    # A fixed wait of about 4 tick means, because a clock that dropped the
+    # blocked ticks would also reach the count in time.
+    await sleepAsync(20.milliseconds)
+    check proofs.atLeast(20)
+
+  asyncTest "stop clears the ticks still waiting":
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    # The gate never fires, so the first tick's proof never finishes.
+    ct.setProofGenerator(gatedProver(newAsyncEvent(), new int))
+    await ct.start()
+
+    ct.pendingTicks += 3
+    ct.tickEvent.fire()
+    checkUntilTimeout:
+      ct.pendingTicks == 2
+    await ct.stop()
+    check ct.pendingTicks == 0
+
+  asyncTest "a tick carries a held loop whose records are still current":
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(withSupply = true, epoch = 1)
+    # Far beyond the proof allowance, P / R_node = 100 ms.
+    let staleAt = Opt.some(Moment.now() + 1.hours)
+    ct.setLoopBuilder(mockBuildLoop(nil, staleAt, @[1.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    checkUntilTimeout:
+      ct.loopSupply.len == ct.supplyTarget
+    # The tick cannot build on demand, so its loop comes from the supply.
+    ct.setLoopBuilder(mockBuildLoopFailing())
+    await ct.serveTick()
+    check sent[] == @[@[1.byte]]
+
+  asyncTest "a held loop whose records grow too old is replaced in the supply":
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(withSupply = true, epoch = 1)
+    # Beyond the proof allowance, P / R_node = 100 ms, so the supply holds it.
+    let staleAt = Moment.now() + 1.seconds
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.some(staleAt), @[1.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    checkUntilTimeout:
+      ct.loopSupply.len == ct.supplyTarget
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[2.byte]))
+    checkUntilTimeout:
+      ct.loopSupply.len == ct.supplyTarget and
+        ct.loopSupply.allIt(it.packet == @[2.byte])
+    # The tick cannot build on demand, so its loop comes from the refilled
+    # supply.
+    ct.setLoopBuilder(mockBuildLoopFailing())
+    await ct.serveTick()
+    check sent[] == @[@[2.byte]]
+
+  asyncTest "a loop built from records already too old is not held":
+    let builds = new int
+    let ct = newManualClock(withSupply = true, epoch = 1)
+    # The retry waits one tick mean, which the manual clock sets to 100 weeks.
+    ct.loopBuildRetryBackoff = 10.milliseconds
+    let agedOut = Opt.some(Moment.now() - 1.seconds)
+    ct.setLoopBuilder(mockBuildLoop(builds, agedOut))
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    # A build already too old for a tick is retried after a backoff, so two
+    # builds show the first was not held.
+    checkUntilTimeout:
+      builds.atLeast(2)
+    check ct.loopSupply.len == 0
+
+  asyncTest "with a supply target of 0 only ticks build loops":
+    let sent = new seq[seq[byte]]
+    let builds = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(builds))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    # `start` has run the supply loop up to its first wait.
+    check:
+      not ct.supplyLoop.finished
+      builds[] == 0
+    await ct.serveTick()
+    await ct.serveTick()
+    # The ticks woke the supply loop, so give it a few turns.
+    await sleepAsync(50.milliseconds)
+    check:
+      builds[] == 2
+      sent[].len == 2
+      ct.loopSupply.len == 0
+
+  asyncTest "a withdrawn origination does not take a tick":
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[0.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let withdrawn = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    let kept = ct.submit(makeReady(@[2.byte])).expect("submitted")
+    ct.withdraw(withdrawn)
+    check ct.queue.len == 1
+    await ct.serveTick()
+    check:
+      (await kept.wait(2.seconds)).isOk
+      sent[] == @[@[2.byte]]
+
+  asyncTest "stop fails queued originations":
+    let ct = newManualClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+
+    let fut = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    await ct.stop()
+    let res = await fut.wait(2.seconds)
+    check:
+      res.isErr
+      ct.queue.len == 0
+
+  asyncTest "stop fails queued originations before a proof that ignores cancellation ends":
+    let ct = newManualClock(epoch = 1)
+    let gate = newAsyncEvent()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    ct.setProofGenerator(
       proc(
-          peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-        if first:
-          first = false
-          await gate.wait()
-        return ok()
+          packet: seq[byte], epoch: uint64
+      ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+        await noCancel gate.wait()
+        return ok(packet)
     )
-    ct.onEpochChange(1)
-
     await ct.start()
+    discard ct.submit(makeReady(@[1.byte])).expect("submitted")
+    let waiting = ct.submit(makeReady(@[2.byte])).expect("submitted")
+    ct.pendingTicks += 1
+    ct.tickEvent.fire()
     checkUntilTimeout:
-      ct.pendingEmissionCount == 1
-    gate.fire()
-    checkUntilTimeout:
-      ct.pendingEmissionCount == 0
-    await ct.stop()
-    check ct.isRunning == false
+      ct.queue.len == 1
 
-  asyncTest "stop cancels in-flight emissions":
-    # interval = 100ms * (1+3) / 4 = 100ms
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 4,
-      epochDuration = 100.milliseconds,
-      coverRateFraction = 1.0,
-      useInternalEpochTimer = false,
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        Delay(10000)
-    )
-    ct.onEpochChange(1)
-
-    await ct.start()
-    checkUntilTimeout:
-      ct.pendingEmissionCount > 0
-    let t0 = Moment.now()
-    await ct.stop()
+    let stopping = ct.stop()
     check:
-      ct.isRunning == false
-      ct.pendingEmissionCount == 0
-      sentPackets[].len == 0
-      (Moment.now() - t0) < 2.seconds
+      (await waiting.wait(2.seconds)).error == "Cover traffic stopped"
+      not stopping.finished
+    gate.fire()
+    await stopping.wait(2.seconds)
 
-suite "CoverTraffic Pre-computation":
-  test "pre-built packets used before on-demand, falls back when empty":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
+  asyncTest "held loops outlast an epoch change":
+    let ct = newManualClock(withSupply = true, epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 1.seconds, enablePrecomputation = true
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.onEpochChange(1)
-
-    let (pid, ma) = makePeerInfo()
-    let prebuiltPacket = @[0xAA.byte]
-    ct.slotPool.addPacket(
-      CoverPacket(packet: prebuiltPacket, firstHopPeerId: pid, firstHopAddr: ma)
-    )
-
-    # First: uses pre-built
-    waitFor ct.emitCoverPacket()
-    check sentPackets[][0] == prebuiltPacket
-
-    # Second: queue empty, falls back to on-demand
-    waitFor ct.emitCoverPacket()
-    check sentPackets[][1].len == PacketSize
-
-  test "epoch change clears stale cover packets":
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 1.seconds, enablePrecomputation = true
-    )
-    let (pid, ma) = makePeerInfo()
-    ct.slotPool.addPacket(
-      CoverPacket(packet: @[0xAA.byte], firstHopPeerId: pid, firstHopAddr: ma)
-    )
+    checkUntilTimeout:
+      ct.loopSupply.len == ct.supplyTarget
+    # A loop is proved at its tick, so it does not belong to an epoch (Mix
+    # Cover Traffic spec §4.3).
     ct.onEpochChange(2)
-    check ct.slotPool.queuedCount == 0 # Stale packets cleared
+    check ct.loopSupply.len == ct.supplyTarget
 
-  test "stale prebuilt proof consumes only one slot":
-    ## Verify that when a prebuilt proof is stale, only ONE slot is consumed
-    ## (the initial claimSlotForCover), not two.
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
+  asyncTest "held loops are used and refilled":
+    let sent = new seq[seq[byte]]
+    let builds = new int
+    let ct = newManualClock(withSupply = true, epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(builds))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 2, epochDuration = 1.seconds, enablePrecomputation = true
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setProofTokenValidator(
-      proc(token: seq[byte]): bool {.gcsafe, raises: [].} =
-        false # All proofs are stale
-    )
-    ct.onEpochChange(1)
-
-    let (pid, ma) = makePeerInfo()
-    ct.slotPool.addPacket(
-      CoverPacket(
-        packet: @[0xAA.byte],
-        firstHopPeerId: pid,
-        firstHopAddr: ma,
-        proofToken: @[0x01.byte],
-      )
-    )
-
-    waitFor ct.emitCoverPacket()
-    # Stale proof: should rebuild on-demand but consume only 1 slot
-    check ct.slotPool.coverClaimed == 1
-    check sentPackets[].len == 1
-    # The sent packet should be on-demand (PacketSize), not the prebuilt one
-    check sentPackets[][0].len == PacketSize
-
-    # Second emission should still succeed (1 of 2 slots used)
-    waitFor ct.emitCoverPacket()
-    check ct.slotPool.coverClaimed == 2
-    check sentPackets[].len == 2
-
-  test "a pre-built packet is rebuilt only once its records are too old":
-    let sentPackets = new seq[seq[byte]]
-    sentPackets[] = @[]
-    let reclaimed = new seq[seq[byte]]
-    reclaimed[] = @[]
-
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 2, epochDuration = 1.seconds, enablePrecomputation = true
-    )
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(sentPackets))
-    ct.setProofTokenReclaimer(mockReclaimProofToken(reclaimed))
-    ct.onEpochChange(1)
-
-    let (pid, ma) = makePeerInfo()
-    let now = Moment.now()
-    for (staleAt, packet) in [
-      (now - 1.seconds, 0xAA.byte), (now + chronos.hours(1), 0xBB.byte)
-    ]:
-      ct.slotPool.addPacket(
-        CoverPacket(
-          packet: @[packet],
-          firstHopPeerId: pid,
-          firstHopAddr: ma,
-          proofToken: @[packet],
-          recordsStaleAt: Opt.some(staleAt),
-        )
-      )
-
-    waitFor ct.emitCoverPacket()
-    waitFor ct.emitCoverPacket()
+    checkUntilTimeout:
+      ct.loopSupply.len == ct.supplyTarget
+    let builtBefore = builds[]
+    await ct.serveTick()
     check:
-      sentPackets[].len == 2
-      sentPackets[][0].len == PacketSize # rebuilt on demand
-      sentPackets[][1] == @[0xBB.byte]
-      reclaimed[] == @[@[0xAA.byte]]
-      ct.slotPool.coverClaimed == 2
+      sent[].len == 1
+      builds[] == builtBefore # the tick did not build on demand
+    checkUntilTimeout:
+      ct.loopSupply.len == ct.supplyTarget
 
-suite "CoverTraffic DoS Protection Independence":
-  test "SpamProtection epoch change propagates to cover traffic":
-    let sp = SpamProtection(proofSize: 0)
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 5)
-    ct.setCoverPacketBuilder(mockBuildCoverPacket())
-    ct.setCoverPacketSender(mockSendCoverPacket(new seq[seq[byte]]))
+  asyncTest "start is idempotent and the clock runs again after stop":
+    let sent = new seq[seq[byte]]
+    let ct = newFastClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    check not ct.running
 
-    sp.registerOnEpochChange(
-      proc(epoch: uint64) {.gcsafe, raises: [].} =
-        ct.onEpochChange(epoch)
-    )
+    await ct.start()
+    await ct.start()
+    check ct.running
+    checkUntilTimeout:
+      sent[].len >= 2
 
-    for _ in 0 ..< 5:
-      discard ct.slotPool.claimSlot()
-    check ct.slotPool.availableSlots == 0
+    await ct.stop()
+    check not ct.running
+    let stoppedAt = sent[].len
+    await sleepAsync(50.milliseconds) # several tick means, to show none fire
+    check sent[].len == stoppedAt
 
-    sp.notifyEpochChange(10)
+    await ct.start()
+    defer:
+      await ct.stop()
+    checkUntilTimeout:
+      sent[].len >= stoppedAt + 2
+
+  asyncTest "a start while a stop is in progress starts loops the next stop ends":
+    let gate = newAsyncEvent()
+    let ct = newFastClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(gatedSendPacket(gate))
+    await ct.start()
+
+    let stopping = ct.stop()
+    await ct.start()
+    await stopping.wait(2.seconds)
+    check ct.running
+
+    # The next stop must end the restarted run's write in flight. Every write
+    # waits on the gate, so the message's write is in flight once a tick has
+    # taken it and started a write.
+    let fut = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    checkUntilTimeout:
+      ct.queue.len == 0 and ct.writes.len > 0
+    await ct.stop()
+    let res = await fut.wait(2.seconds)
     check:
-      ct.slotPool.epoch == 10
-      ct.slotPool.availableSlots == 5
+      not ct.running
+      res.isErr
+      res.error == "Cover traffic stopped"
 
-type PendingCover = object
-  ## Cover traffic whose emission stays pending, before its send or in it, until
-  ## the test cancels it. `started` fires when the emission starts to wait.
-  ct: ConstantRateCoverTraffic
-  started: AsyncEvent
-  reclaimed: ref seq[seq[byte]]
-  sent: ref seq[seq[byte]]
+  asyncTest "a stop during a stop also ends a run started in between":
+    let ct = newManualClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
 
-proc pendingBeforeSend(
-    precomputation = false,
-    builder = mockBuildCoverPacket(),
-    generator: GenerateAndAppendCoverProofProc = nil,
-    hold = Delay(60_000),
-    staleProof = false,
-    reclaimer = true,
-): PendingCover =
-  ## The emission waits before its send.
-  let
-    started = newAsyncEvent()
-    reclaimed = new seq[seq[byte]]
-    sent = new seq[seq[byte]]
-    ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 1.seconds, enablePrecomputation = precomputation
-    )
-  ct.setCoverPacketBuilder(builder)
-  if not generator.isNil:
-    ct.setCoverProofGenerator(generator)
-  if staleProof:
-    ct.setProofTokenValidator(
-      proc(token: seq[byte]): bool {.gcsafe, raises: [].} =
-        false
-    )
-  ct.setCoverPacketSender(mockSendCoverPacket(sent))
-  ct.setSendDelaySampler(
-    proc(): Delay {.gcsafe, raises: [].} =
-      started.fire()
-      hold
-  )
-  if reclaimer:
-    ct.setProofTokenReclaimer(
-      proc(token: seq[byte]) {.gcsafe, raises: [].} =
-        reclaimed[].add(token)
-    )
-  ct.onEpochChange(1)
-  PendingCover(ct: ct, started: started, reclaimed: reclaimed, sent: sent)
+    let first = ct.stop()
+    let starting = ct.start()
+    let second = ct.stop()
+    await allFutures(first, starting, second).wait(2.seconds)
+    check not ct.running
 
-proc pendingInSend(precomputation = false, staleProof = false): PendingCover =
-  ## The emission goes to its send at once, and the send never finishes.
-  let
-    started = newAsyncEvent()
-    reclaimed = new seq[seq[byte]]
-    ct = ConstantRateCoverTraffic.new(
-      totalSlots = 10, epochDuration = 1.seconds, enablePrecomputation = precomputation
-    )
-  ct.setCoverPacketBuilder(mockBuildCoverPacket())
-  ct.setCoverPacketSender(
-    proc(
-        peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-    ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-      started.fire()
-      await newAsyncEvent().wait()
-      return ok()
-  )
-  if staleProof:
-    ct.setProofTokenValidator(
-      proc(token: seq[byte]): bool {.gcsafe, raises: [].} =
-        false
-    )
-  ct.setProofTokenReclaimer(
-    proc(token: seq[byte]) {.gcsafe, raises: [].} =
-      reclaimed[].add(token)
-  )
-  ct.onEpochChange(1)
-  PendingCover(ct: ct, started: started, reclaimed: reclaimed, sent: new seq[seq[byte]])
+  asyncTest "a cancelled start does not cancel the stop it waits for":
+    let ct = newManualClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
 
-proc coverErrorCount(error: string): float64 =
-  try:
-    mix_cover_error.value([error])
-  except KeyError:
-    0.0
+    let stopping = ct.stop()
+    let cancelledStart = ct.start()
+    await cancelledStart.cancelAndWait()
+    await ct.start()
+    await stopping.wait(2.seconds)
+    defer:
+      await ct.stop()
+    check ct.running
 
-proc addPrebuilt(ct: ConstantRateCoverTraffic, proofToken: seq[byte]) =
-  let (pid, ma) = makePeerInfo()
-  doAssert ct.slotPool.addPacket(
-    CoverPacket(
-      packet: @[0xAA.byte],
-      firstHopPeerId: pid,
-      firstHopAddr: ma,
-      proofToken: proofToken,
-    )
-  )
+  asyncTest "stop ends a tick's write in flight and fails its origination":
+    let gate = newAsyncEvent()
+    let ct = newFastClock()
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(gatedSendPacket(gate))
+    await ct.start()
 
-suite "ConstantRateCoverTraffic cancelled emission":
-  asyncTest "prebuilt packet cancelled before send returns slot and reclaims token":
-    let cover = pendingBeforeSend(precomputation = true)
-    cover.ct.addPrebuilt(@[0x7A.byte])
-
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
+    # Every write waits on the gate, so the message's write is in flight once a
+    # tick has taken it and started a write.
+    let fut = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    checkUntilTimeout:
+      ct.queue.len == 0 and ct.writes.len > 0
+    await ct.stop()
+    let res = await fut.wait(2.seconds)
     check:
-      cover.reclaimed[] == @[@[0x7A.byte]]
-      cover.ct.slotPool.coverClaimed == 0
-      cover.sent[].len == 0
+      res.isErr
+      res.error == "Cover traffic stopped"
+      ct.writes.len == 0
 
-  asyncTest "prebuilt packet without token cancelled before send keeps slot":
-    ## With spam protection, a packet with no token keeps its slot, because a
-    ## proof may have used a message ID.
-    let cover = pendingBeforeSend(precomputation = true)
-    cover.ct.addPrebuilt(@[])
+  asyncTest "a tick whose proof finishes after a stop starts no write and fails its origination":
+    let gate = newAsyncEvent()
+    let proofs = new int
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(gatedProver(gate, proofs))
+    await ct.start()
 
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-
-    await emission.cancelAndWait()
-    check:
-      cover.reclaimed[].len == 0
-      cover.ct.slotPool.coverClaimed == 1
-
-  asyncTest "on-demand packet cancelled before send returns slot and reclaims token":
-    let cover = pendingBeforeSend()
-
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
-    check:
-      cover.reclaimed[] == @[@[0x42.byte]]
-      cover.ct.slotPool.coverClaimed == 0
-      cover.sent[].len == 0
-
-  asyncTest "on-demand packet proved at send cancelled before send returns slot and reclaims token":
-    let proved = newAsyncEvent()
-    let cover = pendingBeforeSend(
-      builder = mockBuildCoverPacketNoToken(), generator = mockProofAtSend(proved)
-    )
-
-    let emission = cover.ct.emitCoverPacket()
-    await proved.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
-    check:
-      cover.reclaimed[] == @[@[0x55.byte]]
-      cover.ct.slotPool.coverClaimed == 0
-      cover.sent[].len == 0
-
-  asyncTest "prebuilt packet proved at send cancelled before send returns slot and reclaims token":
-    let proved = newAsyncEvent()
-    let cover =
-      pendingBeforeSend(precomputation = true, generator = mockProofAtSend(proved))
-    cover.ct.addPrebuilt(@[])
-
-    let emission = cover.ct.emitCoverPacket()
-    await proved.wait().wait(5.seconds)
-
-    await emission.cancelAndWait()
-    check:
-      cover.reclaimed[] == @[@[0x55.byte]]
-      cover.ct.slotPool.coverClaimed == 0
-      cover.sent[].len == 0
-
-  asyncTest "packet without spam protection cancelled before send returns slot":
-    let cover =
-      pendingBeforeSend(builder = mockBuildCoverPacketNoToken(), reclaimer = false)
-
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
-    check:
-      cover.ct.slotPool.coverClaimed == 0
-      cover.sent[].len == 0
-
-  asyncTest "packet with build token and no reclaimer cancelled before send keeps slot":
-    let cover = pendingBeforeSend(reclaimer = false)
-
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
-    check cover.ct.slotPool.coverClaimed == 1
-
-  asyncTest "packet proved at send with no reclaimer cancelled before send keeps slot":
-    let proved = newAsyncEvent()
-    let cover = pendingBeforeSend(
-      builder = mockBuildCoverPacketNoToken(),
-      generator = mockProofAtSend(proved),
-      reclaimer = false,
-    )
-
-    let emission = cover.ct.emitCoverPacket()
-    await proved.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
-    check cover.ct.slotPool.coverClaimed == 1
-
-  asyncTest "packet cancelled during proof at send keeps slot":
-    let started = newAsyncEvent()
-    let cover = pendingBeforeSend(
-      builder = mockBuildCoverPacketNoToken(),
-      generator = mockPendingProofAtSend(started),
-    )
-
-    let emission = cover.ct.emitCoverPacket()
-    await started.wait().wait(5.seconds)
-
-    await emission.cancelAndWait()
-    check:
-      cover.reclaimed[].len == 0
-      cover.ct.slotPool.coverClaimed == 1
-
-  asyncTest "packet proved at send as cancel comes returns slot and reclaims token":
-    let (proofStarted, gate) = (newAsyncEvent(), newAsyncEvent())
-    let cover = pendingBeforeSend(
-      builder = mockBuildCoverPacketNoToken(),
-      generator = mockGatedProofAtSend(proofStarted, gate),
-    )
-
-    let emission = cover.ct.emitCoverPacket()
-    await proofStarted.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
+    let fut = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    # The tick takes the message and waits on the gate in its proof.
+    let tick = ct.serveTick()
+    check ct.queue.len == 0
+    await ct.stop()
     gate.fire()
-    await emission.cancelAndWait()
+    await tick.wait(2.seconds)
+    let res = await fut.wait(2.seconds)
     check:
-      cover.reclaimed[] == @[@[0x66.byte]]
-      cover.ct.slotPool.coverClaimed == 0
-      cover.sent[].len == 0
+      proofs[] == 1
+      sent[].len == 0
+      ct.writes.len == 0
+      res.isErr
+      res.error == "Cover traffic stopped"
 
-  asyncTest "on-demand packet proved at send held across epoch change reclaims token":
-    let proved = newAsyncEvent()
-    let cover = pendingBeforeSend(
-      builder = mockBuildCoverPacketNoToken(),
-      generator = mockProofAtSend(proved),
-      hold = Delay(100),
-    )
+  asyncTest "a loop tick whose proof finishes after a stop starts no write":
+    let gate = newAsyncEvent()
+    let proofs = new int
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(gatedProver(gate, proofs))
+    await ct.start()
 
-    let emission = cover.ct.emitCoverPacket()
-    await proved.wait().wait(5.seconds)
-    cover.ct.onEpochChange(2)
-    await emission.wait(5.seconds)
+    # The tick builds a loop and waits on the gate in its proof.
+    let tick = ct.serveTick()
+    await ct.stop()
+    gate.fire()
+    await tick.wait(2.seconds)
     check:
-      cover.reclaimed[] == @[@[0x55.byte]]
-      cover.sent[].len == 0
+      proofs[] == 1
+      sent[].len == 0
+      ct.writes.len == 0
 
-  asyncTest "prebuilt packet proved at send held across epoch change reclaims token":
-    let proved = newAsyncEvent()
-    let cover = pendingBeforeSend(
-      precomputation = true, generator = mockProofAtSend(proved), hold = Delay(100)
-    )
-    cover.ct.addPrebuilt(@[])
+  asyncTest "a stop cancels the proof of the tick being served and fails its origination":
+    let gate = newAsyncEvent()
+    let proofs = new int
+    let cancelled = new bool
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    ct.setProofGenerator(gatedProver(gate, proofs, cancelled))
+    await ct.start()
 
-    let emission = cover.ct.emitCoverPacket()
-    await proved.wait().wait(5.seconds)
-    cover.ct.onEpochChange(2)
-    await emission.wait(5.seconds)
+    let fut = ct.submit(makeReady(@[1.byte])).expect("submitted")
+    # A tick fires as the clock would fire it, and its proof waits on the gate.
+    ct.pendingTicks += 1
+    ct.tickEvent.fire()
+    checkUntilTimeout:
+      ct.queue.len == 0
+    await ct.stop()
+    let res = await fut.wait(2.seconds)
     check:
-      cover.reclaimed[] == @[@[0x55.byte]]
-      cover.sent[].len == 0
+      res.isErr
+      res.error == "Cover traffic stopped"
+      cancelled[]
+      proofs[] == 0
+      sent[].len == 0
 
-  asyncTest "stale prebuilt packet reclaims token of its proof at send before rebuild":
-    let cover = pendingBeforeSend(
-      precomputation = true,
-      generator = mockProofAtSend(newAsyncEvent()),
-      hold = Delay(0),
-      staleProof = true,
-    )
-    cover.ct.addPrebuilt(@[0x7A.byte])
+  asyncTest "a tick cancelled while it builds a loop returns its slot":
+    let gate = newAsyncEvent()
+    let builds = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(gatedBuildLoop(gate, builds, makeReady(@[1.byte])))
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    await cover.ct.emitCoverPacket().wait(5.seconds)
+    let tick = ct.serveTick()
+    checkUntilTimeout:
+      builds[] == 1
+    await tick.cancelAndWait()
+    check ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare
+
+  asyncTest "a held build gate stops rebuilds and loop builds until it is released":
+    # Mix Cover Traffic spec §9.1.
+    let builds = new int
+    let rebuilds = new int
+    let ct = newManualClock(withSupply = true, epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(builds))
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    let releaseGate = newAsyncEvent()
+    let holding = ct.holdBuildGate(releaseGate)
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    # Within the proof allowance, P / R_node = 100 ms, so it is due at once.
+    let aging = makeReady(@[1.byte], Opt.some(Moment.now() + 50.milliseconds))
+    let rebuild = mockRebuild(makeReady(@[2.byte]), rebuilds)
+    discard ct.submit(aging, Opt.some(rebuild)).expect("submitted")
+    # Nothing marks a build that does not happen, so give them a few turns.
+    await sleepAsync(50.milliseconds)
     check:
-      cover.reclaimed[] == @[@[0x7A.byte], @[0x55.byte]]
-      cover.sent[].len == 1
+      builds[] == 0
+      rebuilds[] == 0
 
-  asyncTest "packet cancelled after epoch change reclaims token, returns no slot":
-    let cover = pendingBeforeSend()
+    releaseGate.fire()
+    await holding.wait(2.seconds)
+    checkUntilTimeout:
+      builds.atLeast(1)
+      rebuilds[] == 1
 
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
+  asyncTest "a queued message whose records grow too old is rebuilt in place":
+    let sent = new seq[seq[byte]]
+    let rebuilds = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    cover.ct.onEpochChange(2)
-    check cover.ct.slotPool.claimSlotForCover()
+    let rebuild = mockRebuild(makeReady(@[2.byte]), rebuilds)
+    # Beyond the proof allowance, P / R_node = 100 ms, so it starts ready.
+    let aging = makeReady(@[1.byte], Opt.some(Moment.now() + 300.milliseconds))
+    let first = ct.submit(aging, Opt.some(rebuild)).expect("submitted")
+    let second = ct.submit(makeReady(@[3.byte])).expect("submitted")
 
-    await emission.cancelAndWait()
+    checkUntilTimeout:
+      rebuilds[] == 1
+    await ct.serveTick()
+    await ct.serveTick()
     check:
-      cover.reclaimed[] == @[@[0x42.byte]]
-      cover.ct.slotPool.coverClaimed == 1
+      (await first.wait(2.seconds)).isOk
+      (await second.wait(2.seconds)).isOk
+      # The rebuilt packet kept its place ahead of the second message.
+      sent[] == @[@[2.byte], @[3.byte]]
 
-  asyncTest "cancel after build failure returns slot and counts no error":
-    let cover = pendingBeforeSend(builder = mockBuildCoverPacketFailing())
-    let buildFailed = coverErrorCount("BUILD_FAILED")
+  asyncTest "a queued message that cannot be rebuilt fails and leaves the queue":
+    let sent = new seq[seq[byte]]
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-    check cover.ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
+    let stale = makeReady(@[1.byte], Opt.some(Moment.now() - 1.seconds))
+    let first = ct.submit(stale, Opt.some(mockRebuildFailing())).expect("submitted")
+    let second = ct.submit(makeReady(@[2.byte])).expect("submitted")
+    let res = await first.wait(2.seconds)
     check:
-      cover.ct.slotPool.coverClaimed == 0
-      coverErrorCount("BUILD_FAILED") == buildFailed
-
-  asyncTest "cancel after build failure and epoch change counts no error":
-    let cover = pendingBeforeSend(builder = mockBuildCoverPacketFailing())
-    let buildFailed = coverErrorCount("BUILD_FAILED")
-    let epochCrossed = coverErrorCount("EPOCH_CROSSED")
-
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-
-    cover.ct.onEpochChange(2)
-    check cover.ct.slotPool.claimSlotForCover()
-
-    await emission.cancelAndWait()
+      res.isErr
+      res.error == "Failed to rebuild: mock build failure"
+      ct.queue.len == 1
+    await ct.serveTick()
     check:
-      cover.ct.slotPool.coverClaimed == 1
-      coverErrorCount("BUILD_FAILED") == buildFailed
-      coverErrorCount("EPOCH_CROSSED") == epochCrossed
+      (await second.wait(2.seconds)).isOk
+      sent[] == @[@[2.byte]]
 
-  asyncTest "on-demand packet cancelled in send keeps slot and token":
-    let cover = pendingInSend()
+  asyncTest "a queued message whose records grow too old without a rebuild fails":
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-
-    await emission.cancelAndWait()
+    let agedOut = Opt.some(Moment.now() - 1.seconds)
+    let fut = ct.submit(makeReady(@[1.byte], agedOut)).expect("submitted")
+    let res = await fut.wait(2.seconds)
     check:
-      cover.reclaimed[].len == 0
-      cover.ct.slotPool.coverClaimed == 1
+      res.isErr
+      res.error == "Records grew too old while queued"
+      ct.queue.len == 0
 
-  asyncTest "prebuilt packet cancelled in send keeps slot and token":
-    let cover = pendingInSend(precomputation = true)
-    cover.ct.addPrebuilt(@[0x7A.byte])
+  asyncTest "the proof allowance follows the slot total":
+    # P / R_node is 10 s for 100 slots and 100 s for 10.
+    for (totalSlots, accepted) in [(100, true), (10, false)]:
+      let ct = PoissonRateCoverTraffic.new(
+        rng = rng(),
+        totalSlots = 10,
+        baseSlots = 10,
+        epochDuration = 1000.seconds,
+        tickMean = 100.weeks,
+      )
+      ct.supplyTarget = 0
+      ct.useExternalEpochs()
+      ct.setProofGenerator(passThroughProver())
+      ct.setLoopBuilder(mockBuildLoop())
+      ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+      ct.slotPool.setTotalSlots(totalSlots)
+      await ct.start()
 
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
+      let staleAt = Opt.some(Moment.now() + 50.seconds)
+      let fut = ct.submit(makeReady(@[1.byte], staleAt)).expect("submitted")
+      await ct.serveTick()
+      check (await fut.wait(2.seconds)).isOk == accepted
+      await ct.stop()
 
-    await emission.cancelAndWait()
+  asyncTest "a queued message whose rebuild is still too old fails":
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop())
+    ct.setPacketSender(mockSendPacket(new seq[seq[byte]]))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let agedOut = Opt.some(Moment.now() - 1.seconds)
+    let fut = ct
+      .submit(
+        makeReady(@[1.byte], agedOut),
+        Opt.some(mockRebuild(makeReady(@[2.byte], agedOut))),
+      )
+      .expect("submitted")
+    let res = await fut.wait(2.seconds)
     check:
-      cover.reclaimed[].len == 0
-      cover.ct.slotPool.coverClaimed == 1
+      res.isErr
+      res.error == "Failed to rebuild: Records too old for a tick"
+      ct.queue.len == 0
 
-  asyncTest "rebuilt packet cancelled in send keeps slot and token":
-    let cover = pendingInSend(precomputation = true, staleProof = true)
-    cover.ct.addPrebuilt(@[0x7A.byte])
+  asyncTest "a tick leaves a too-old head in place and carries a loop":
+    let sent = new seq[seq[byte]]
+    let rebuilds = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[0.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    let emission = cover.ct.emitCoverPacket()
-    await cover.started.wait().wait(5.seconds)
-    # The cover traffic reclaimed the stale token before the new build.
-    check cover.reclaimed[] == @[@[0x7A.byte]]
-
-    await emission.cancelAndWait()
+    let agedOut = Opt.some(Moment.now() - 1.seconds)
+    let fut = ct
+      .submit(
+        makeReady(@[1.byte], agedOut),
+        Opt.some(mockRebuild(makeReady(@[2.byte]), rebuilds)),
+      )
+      .expect("submitted")
+    # The rebuild loop runs only once the test yields, so the tick finds the
+    # head still too old.
+    await ct.serveTick()
     check:
-      cover.reclaimed[] == @[@[0x7A.byte]]
-      cover.ct.slotPool.coverClaimed == 1
+      sent[] == @[@[0.byte]]
+      ct.queue.len == 1
+      not fut.finished
+    checkUntilTimeout:
+      rebuilds[] == 1
+
+  asyncTest "a tick passes over a too-old message to the next ready one":
+    let sent = new seq[seq[byte]]
+    let rebuilds = new int
+    let ct = newManualClock(epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[0.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let agedOut = Opt.some(Moment.now() - 1.seconds)
+    let stale = ct
+      .submit(
+        makeReady(@[1.byte], agedOut),
+        Opt.some(mockRebuild(makeReady(@[2.byte]), rebuilds)),
+      )
+      .expect("submitted")
+    let ready = ct.submit(makeReady(@[3.byte])).expect("submitted")
+    let last = ct.submit(makeReady(@[4.byte])).expect("submitted")
+    # The rebuild loop runs only once the test yields, so the tick finds the
+    # head still too old.
+    await ct.serveTick()
+    check:
+      sent[] == @[@[3.byte]]
+      ct.queue.len == 2
+      not stale.finished
+    # The rebuilt head and the message behind the one taken keep their places.
+    checkUntilTimeout:
+      rebuilds[] == 1
+    await ct.serveTick()
+    await ct.serveTick()
+    check:
+      (await ready.wait(2.seconds)).isOk
+      (await stale.wait(2.seconds)).isOk
+      (await last.wait(2.seconds)).isOk
+      sent[] == @[@[3.byte], @[2.byte], @[4.byte]]
+
+  asyncTest "a tick passes over a message that would grow too old during its proof":
+    let sent = new seq[seq[byte]]
+    let rebuilds = new int
+    # P / R_node = 10 s / 3: the mean proving time that Mix Cover Traffic
+    # spec §5.1 allows.
+    let ct = newManualClock(totalSlots = PathLength, epoch = 1)
+    ct.setLoopBuilder(mockBuildLoop(nil, Opt.none(Moment), @[0.byte]))
+    ct.setPacketSender(mockSendPacket(sent))
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    let agingOut = Opt.some(Moment.now() + 2.seconds)
+    let aging = ct
+      .submit(
+        makeReady(@[1.byte], agingOut),
+        Opt.some(mockRebuild(makeReady(@[2.byte]), rebuilds)),
+      )
+      .expect("submitted")
+    let ready = ct.submit(makeReady(@[3.byte])).expect("submitted")
+    await ct.serveTick()
+    check:
+      (await ready.wait(1.seconds)).isOk
+      sent[] == @[@[3.byte]]
+      not aging.finished
+    checkUntilTimeout:
+      rebuilds[] == 1

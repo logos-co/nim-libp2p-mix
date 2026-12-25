@@ -3,7 +3,7 @@
 
 {.used.}
 
-import std/tables
+import std/[importutils, sequtils, strutils, tables]
 import chronos, metrics, results, strformat
 import
   libp2p/
@@ -15,6 +15,7 @@ import libp2p_mix/spam_protection
 import libp2p_mix/curve25519
 import libp2p_mix/delay_strategy
 import libp2p_mix/mix_metrics
+import libp2p_mix/cover_traffic
 
 import ./tools/crypto
 import ./[mock_mix, spam_protection_impl]
@@ -36,6 +37,64 @@ proc createSwitch*(
     .withNoise()
     .build()
 
+proc passThroughProver*(): GenerateAndAppendProofProc =
+  ## Returns each packet unchanged, with no proof appended.
+  return proc(
+      packet: seq[byte], epoch: uint64
+  ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+    return ok(packet)
+
+template sumIt*(items: openArray, value: untyped): int =
+  ## The sum of `value` over `items`, with each item bound to `it`.
+  var total = 0
+  for it {.inject.} in items:
+    total += value
+  total
+
+privateAccess(PoissonRateCoverTraffic)
+
+proc newManualClock*(
+    T: typedesc[PoissonRateCoverTraffic],
+    totalSlots: int = 100,
+    queueLimit: int = 8,
+    withSupply: bool = false,
+    epoch: uint64 = 0,
+): T =
+  ## A clock of type `T` in `epoch` whose ticks are served by hand, and whose
+  ## epochs change only when the test says so. Its tick mean of 100 weeks
+  ## makes a tick of the background clock during a test vanishingly unlikely.
+  ## Unless `withSupply`, it holds no loops and ticks build them on demand.
+  let ct = T.new(
+    rng = rng(),
+    totalSlots = totalSlots,
+    baseSlots = totalSlots,
+    tickMean = 100.weeks,
+    queueLimit = queueLimit,
+  )
+  if not withSupply:
+    ct.supplyTarget = 0
+  ct.useExternalEpochs()
+  ct.setProofGenerator(passThroughProver())
+  ct.onEpochChange(epoch)
+  ct
+
+proc newManualClock*(
+    totalSlots: int = 100,
+    queueLimit: int = 8,
+    withSupply: bool = false,
+    epoch: uint64 = 0,
+): PoissonRateCoverTraffic =
+  PoissonRateCoverTraffic.newManualClock(totalSlots, queueLimit, withSupply, epoch)
+
+proc holdBuildGate*(
+    ct: PoissonRateCoverTraffic, release: AsyncEvent
+) {.async: (raises: [CancelledError]).} =
+  ## Holds the build gate of `ct` until `release` fires. `withBuildGate` keeps
+  ## the gate one `BuildYield` longer, so callers await this to know it is
+  ## free.
+  ct.withBuildGate:
+    await release.wait()
+
 proc setupMixNode[T: MixProtocol](
     mixNodeInfo: MixNodeInfo,
     switch: Switch,
@@ -44,7 +103,8 @@ proc setupMixNode[T: MixProtocol](
     delayStrategy: Opt[DelayStrategy] = Opt.none(DelayStrategy),
     hopBackoff: Duration = DefaultHopBackoff,
     hopAddressPolicy: PeerAddressPolicy = defaultAddressPolicy,
-    coverConf = Opt.none(CoverConf),
+    coverTraffic: Opt[CoverTraffic] = Opt.none(CoverTraffic),
+    coverConf: Opt[CoverConf] = Opt.none(CoverConf),
 ): T =
   let spamProtection =
     if spamProtectionRateLimit.isSome():
@@ -54,7 +114,7 @@ proc setupMixNode[T: MixProtocol](
     else:
       Opt.none(SpamProtection)
   if coverConf.isSome:
-    # Cover runs on a ready membership with R from the rate limit, at 1 s epochs.
+    # A ready membership with the rate limit, at 1 s epochs.
     let sp = spamProtection.get()
     sp.epochDuration = 1.seconds
     sp.setMembership(
@@ -76,6 +136,7 @@ proc setupMixNode[T: MixProtocol](
     delayStrategy = Opt.some(actualDelayStrategy),
     hopBackoff = hopBackoff,
     hopAddressPolicy = hopAddressPolicy,
+    coverTraffic = coverTraffic,
     coverConf = coverConf,
   )
 
@@ -93,16 +154,25 @@ proc setupMixNodes*(
     delayStrategy = Opt.none(DelayStrategy),
     hopBackoff: Duration = DefaultHopBackoff,
     hopAddressPolicy: PeerAddressPolicy = defaultAddressPolicy,
+    cover = Opt.none(CoverTraffic),
+    coverAt = 0,
     coverConf = Opt.none(CoverConf),
 ): Future[seq[MixProtocol]] {.async.} =
+  ## The node at `coverAt` runs `cover`, if set. With `coverConf`, every node
+  ## has a ready membership with the rate limit `spamProtectionRateLimit`.
   var nodes: seq[MixProtocol] = @[]
   let nodeInfos = MixNodeInfo.generateRandomMany(numNodes, rng())
-  for mixNodeInfo in nodeInfos:
+  for i, mixNodeInfo in nodeInfos:
     let switch =
       createSwitch(mixNodeInfo.multiAddr, Opt.some(mixNodeInfo.libp2pPrivKey))
+    let coverTraffic =
+      if i == coverAt:
+        cover
+      else:
+        Opt.none(CoverTraffic)
     let mixNode = setupMixNode[MixProtocol](
       mixNodeInfo, switch, destReadBehavior, spamProtectionRateLimit, delayStrategy,
-      hopBackoff, hopAddressPolicy, coverConf,
+      hopBackoff, hopAddressPolicy, coverTraffic, coverConf,
     )
     mixNode.nodePool.add(nodeInfos.includeAllExcept(mixNodeInfo))
     nodes.add(mixNode)
@@ -157,6 +227,16 @@ proc toMixDestination*(switch: Switch): MixDestination =
 
 proc toMixDestination*(node: MixProtocol): MixDestination =
   node.switch.toMixDestination()
+
+proc sendToLast*(nodes: seq[MixProtocol]): Future[Result[Opt[SurbSession], string]] =
+  ## A send without SURBs from the first node to the last.
+  nodes[0].anonymizeLocalProtocolSend(
+    newAsyncQueue[seq[byte]](),
+    @[1.byte],
+    "/test/1.0.0",
+    nodes[^1].toMixDestination(),
+    0,
+  )
 
 ###
 
@@ -301,6 +381,36 @@ proc forwardedCount*(role: string): float64 =
   except KeyError:
     0.0
 
+proc forwardClaimsRejected*(): float64 =
+  ## The count of `mix_slot_claim_rejected` for forwards. 0 before the label
+  ## exists.
+  try:
+    mix_slot_claim_rejected.value(["forward"])
+  except KeyError:
+    0.0
+
+proc receivedCount*(role: string): float64 =
+  ## The count of `mix_messages_recvd` for `role`. 0 before the label exists.
+  try:
+    mix_messages_recvd.value([role])
+  except KeyError:
+    0.0
+
+proc replySurb*(nodes: seq[MixProtocol]): SURB =
+  ## A SURB from the first node, for a reply from the last node, which is its
+  ## exit.
+  let exitPeerId = nodes[^1].switch.peerInfo.peerId
+  nodes[0]
+    .buildSurb(rng().generate(SURBIdentifier), exitPeerId, exitPeerId)
+    .expect("SURB").surb
+
+proc mixMetrics*(): seq[string] =
+  ## Every `mix_` metric with its labels and value, to compare before and after
+  ## an action that must change none.
+  # `toText` takes the registry's lock.
+  {.cast(gcsafe).}:
+    defaultRegistry.toText().splitLines().filterIt(it.startsWith("mix_"))
+
 proc outgoingMixStreams*(switch: Switch): seq[Connection] =
   ## List the open outgoing mix streams of a switch.
   var streams: seq[Connection]
@@ -326,3 +436,14 @@ proc readUntilEnd*(conn: Connection) {.async: (raises: [CancelledError]).} =
     return
   except LPStreamError as exc:
     raiseAssert "reading a hop stream failed: " & exc.msg
+
+proc mockSendPacket*(
+    sentPackets: ref seq[seq[byte]], outcome: SendOutcome = Sent
+): SendPacketProc =
+  ## Records each proved packet it sends, and reports `outcome`.
+  return proc(
+      ready: ReadyPacket, proved: seq[byte]
+  ): Future[SendOutcome] {.async: (raises: [CancelledError]).} =
+    if outcome == Sent:
+      sentPackets[].add(proved)
+    return outcome

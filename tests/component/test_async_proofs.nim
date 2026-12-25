@@ -1,25 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 {.used.}
 
-import std/strutils
-import chronos, results, metrics
+import std/[importutils, strutils]
+import chronos, results
 import libp2p/switch
 import libp2p/stream/connection
 import libp2p_mix
-import
-  libp2p_mix/[mix_protocol, spam_protection, cover_traffic, mix_metrics, delay_strategy]
+import libp2p_mix/cover_traffic {.all.}
+import libp2p_mix/[mix_protocol, spam_protection, delay_strategy, sphinx]
 import libp2p_mix/surb_store
 import ../utils
 import ../tools/[unittest, lifecycle, crypto]
+
+privateAccess(SlotPool)
 
 type AsyncProofs = ref object of SpamProtection
   generated, verified: int
   unavailable, blocked, pending, cancelled: bool
   proofGate: AsyncEvent
-  coverEpochs: seq[uint64]
-
-method precomputeCoverProofs(sp: AsyncProofs): bool {.gcsafe, raises: [].} =
-  false
+  tickEpochs: seq[uint64]
 
 method generateProofAsync(
     sp: AsyncProofs, packet: seq[byte]
@@ -51,7 +50,7 @@ method generateProofAsync(
 method generateProofAsync(
     sp: AsyncProofs, packet: seq[byte], epoch: uint64
 ): Future[Result[ProofResult, string]] {.async: (raises: [CancelledError]).} =
-  sp.coverEpochs.add(epoch)
+  sp.tickEpochs.add(epoch)
   return await sp.generateProofAsync(packet)
 
 method verifyProofAsync(
@@ -105,124 +104,107 @@ proc outcome(write: Future[void]): Future[string] {.async.} =
     return $write.error.name & ": " & write.error.msg
   ""
 
+proc newTickNode(
+    provider: AsyncProofs, ct: PoissonRateCoverTraffic, sent: ref seq[seq[byte]]
+): MixProtocol =
+  ## A node whose ticks `ct` serves and `provider` proves. Their packets go to
+  ## `sent` instead of the network.
+  let infos = MixNodeInfo.generateRandomMany(3, rng())
+  let node = MixProtocol.new(
+    infos[0],
+    createSwitch(infos[0].multiAddr, Opt.some(infos[0].libp2pPrivKey)),
+    spamProtection = Opt.some(SpamProtection(provider)),
+    delayStrategy = Opt.some(DelayStrategy(NoSamplingDelayStrategy.new(rng()))),
+    coverTraffic = Opt.some(CoverTraffic(ct)),
+  )
+  node.nodePool.add(infos.includeAllExcept(infos[0]))
+  ct.setPacketSender(mockSendPacket(sent))
+  node
+
 suite "Asynchronous proof provider":
   asyncTeardown:
     checkTrackers()
 
-  asyncTest "cover proofs overlap hold and epoch-crossed packets are discarded":
-    let infos = MixNodeInfo.generateRandomMany(3, rng())
-    let sw = createSwitch(infos[0].multiAddr, Opt.some(infos[0].libp2pPrivKey))
+  asyncTest "a tick proved after its epoch ended is sent and spends no slot of the next":
     let provider = AsyncProofs(proofSize: 1, proofGate: newAsyncEvent())
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 2,
-      epochDuration = 20.milliseconds,
-      enablePrecomputation = true,
-      useInternalEpochTimer = false,
-    )
-    let node = MixProtocol.new(
-      infos[0],
-      sw,
-      spamProtection = Opt.some(SpamProtection(provider)),
-      delayStrategy = Opt.some(DelayStrategy(NoSamplingDelayStrategy.new(rng()))),
-      coverTraffic = Opt.some(CoverTraffic(ct)),
-    )
-    for info in infos[1 .. ^1]:
-      node.nodePool.add(info.toMixPubInfo())
-
-    var sent = 0
-    ct.setCoverPacketSender(
-      proc(
-          peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-        inc sent
-        return ok()
-    )
-    ct.setSendDelaySampler(
-      proc(): Delay {.gcsafe, raises: [].} =
-        Delay(200)
-    )
-    ct.onEpochChange(7)
-
-    let emission = ct.emitCoverPacket()
-    await sleepAsync(250.milliseconds)
-    check provider.pending
-    check provider.coverEpochs == @[7'u64]
-
-    ct.onEpochChange(8)
-    provider.proofGate.fire()
-    await emission
-    check sent == 0
-
-    let built = (await node.buildCoverPacket(9)).tryGet()
-    provider.proofGate = newAsyncEvent()
-    ct.onEpochChange(9)
-    ct.slotPool.addPacket(
-      CoverPacket(
-        packet: built.packet,
-        firstHopPeerId: built.firstHopPeerId,
-        firstHopAddr: built.firstHopAddr,
-      )
-    )
-
-    let prebuiltEmission = ct.emitCoverPacket()
-    await sleepAsync(250.milliseconds)
-    check provider.pending
-    check provider.coverEpochs == @[7'u64, 9'u64]
-
-    ct.onEpochChange(10)
-    provider.proofGate.fire()
-    await prebuiltEmission
-    check sent == 0
-
-    provider.cancelled = false
-    provider.proofGate = newAsyncEvent()
-    ct.onEpochChange(11)
+    let ct = newManualClock(totalSlots = 2 * PathLength, epoch = 7)
+    let sent = new seq[seq[byte]]
+    discard newTickNode(provider, ct, sent)
     await ct.start()
+    defer:
+      await ct.stop()
+
+    # The tick's claim counts against the share of the epoch it was made in,
+    # even when its proof completes in the next one, so the new epoch's share
+    # is untouched.
+    let tick = ct.serveTick()
     checkUntilTimeout:
       provider.pending
-    await ct.stop()
-    check provider.cancelled
-    check not provider.pending
+    check ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare - 1
+    ct.onEpochChange(8)
+    provider.proofGate.fire()
+    await tick.wait(2.seconds)
+    check:
+      sent[].len == 1
+      ct.slotPool.availableSlots(Tick) == ct.slotPool.originationShare
 
-  asyncTest "cover proof completed within the epoch is sent":
-    let infos = MixNodeInfo.generateRandomMany(3, rng())
-    let sw = createSwitch(infos[0].multiAddr, Opt.some(infos[0].libp2pPrivKey))
+  asyncTest "a tick whose loop build outlasts its epoch is proved for the epoch of its slot":
     let provider = AsyncProofs(proofSize: 1)
-    let ct = ConstantRateCoverTraffic.new(
-      totalSlots = 2,
-      epochDuration = 1.seconds,
-      enablePrecomputation = false,
-      useInternalEpochTimer = false,
+    let ct = newManualClock(totalSlots = 2 * PathLength, epoch = 7)
+    let sent = new seq[seq[byte]]
+    let node = newTickNode(provider, ct, sent)
+    let releaseBuild = newAsyncEvent()
+    ct.setLoopBuilder(
+      proc(): Future[Result[ReadyPacket, string]] {.async: (raises: [CancelledError]).} =
+        await releaseBuild.wait()
+        return await node.buildLoopPacket()
     )
-    let node = MixProtocol.new(
-      infos[0],
-      sw,
-      spamProtection = Opt.some(SpamProtection(provider)),
-      delayStrategy = Opt.some(DelayStrategy(NoSamplingDelayStrategy.new(rng()))),
-      coverTraffic = Opt.some(CoverTraffic(ct)),
-    )
-    for info in infos[1 .. ^1]:
-      node.nodePool.add(info.toMixPubInfo())
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    var sentPacket: seq[byte]
-    ct.setCoverPacketSender(
-      proc(
-          peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-      ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-        sentPacket = packet
-        return ok()
-    )
-    ct.onEpochChange(7)
+    let tick = ct.serveTick()
+    ct.onEpochChange(8)
+    releaseBuild.fire()
+    await tick.wait(2.seconds)
+    check:
+      provider.tickEpochs == @[7'u64]
+      sent[].len == 1
 
-    await ct.emitCoverPacket()
+  asyncTest "a tick before the first epoch announcement leaves the epoch to the provider":
+    let provider = AsyncProofs(proofSize: 1)
+    let ct = newManualClock(totalSlots = 2 * PathLength)
+    let sent = new seq[seq[byte]]
+    discard newTickNode(provider, ct, sent)
+    await ct.start()
+    defer:
+      await ct.stop()
 
-    check provider.coverEpochs == @[7'u64]
-    check provider.generated == 1
+    await ct.serveTick()
+    check:
+      provider.tickEpochs.len == 0
+      provider.generated == 1
+      sent[].len == 1
+
+  asyncTest "a tick proves its packet through the spam protection":
+    let provider = AsyncProofs(proofSize: 1)
+    let ct = newManualClock(totalSlots = 2 * PathLength, epoch = 7)
+    let sent = new seq[seq[byte]]
+    discard newTickNode(provider, ct, sent)
+    await ct.start()
+    defer:
+      await ct.stop()
+
+    await ct.serveTick()
+
+    check:
+      provider.generated == 1
+      sent[].len == 1
     let (packet, proof) =
-      extractProofFromPacket(sentPacket, SpamProtection(provider)).tryGet()
+      extractProofFromPacket(sent[][0], SpamProtection(provider)).expect("proof")
     check proof == @[packet[0]]
 
-  asyncTest "cover precomputation spends no proofs; routing awaits per-hop proofs":
+  asyncTest "a loop build spends no proof, each hop proves, and a failed or cancelled proof ends the send":
     let infos = MixNodeInfo.generateRandomMany(5, rng())
     var nodes: seq[MixProtocol]
     var providers: seq[AsyncProofs]
@@ -242,25 +224,22 @@ suite "Asynchronous proof provider":
       nodes.add(node)
       providers.add(provider)
     startAndDeferStop(nodes)
-    let received = mix_cover_received.value()
-    let cover = (await nodes[0].buildCoverPacket()).tryGet()
+    let cover = (await nodes[0].buildLoopPacket()).expect("loop packet")
     check providers[0].generated == 0
-    check cover.proofToken.len == 0
     check (
       await nodes[0].sendCoverPacket(
         cover.firstHopPeerId, cover.firstHopAddr, cover.packet
       )
     ).isOk
+    # The loop's last hop, the sender, verifies the last of the three per-hop
+    # proofs once the loop comes back.
     checkUntilTimeout:
-      mix_cover_received.value() > received
-    var generated, verified: int
-    for sp in providers:
-      generated += sp.generated
-      verified += sp.verified
-    check generated == 3
-    check verified == 3
+      providers.sumIt(it.verified) == 3
+    check:
+      providers.sumIt(it.generated) == 3
+      providers[0].verified == 1
     providers[0].unavailable = true
-    let next = (await nodes[0].buildCoverPacket()).tryGet()
+    let next = (await nodes[0].buildLoopPacket()).expect("loop packet")
     check (
       await nodes[0].sendCoverPacket(
         next.firstHopPeerId, next.firstHopAddr, next.packet
@@ -279,8 +258,9 @@ suite "Asynchronous proof provider":
     checkUntilTimeout:
       providers[0].pending
     await sending.cancelAndWait()
-    check providers[0].cancelled
-    check not providers[0].pending
+    check:
+      providers[0].cancelled
+      not providers[0].pending
 
   asyncTest "a pending write refuses a second write":
     let provider = AsyncProofs(proofSize: 1, blocked: true)

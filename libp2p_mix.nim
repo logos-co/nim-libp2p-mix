@@ -39,7 +39,7 @@ export DestReadBehavior
 export registerDestReadBehavior
 export localMixPubInfo
 export setLocalMultiAddr
-export buildCoverPacket
+export buildLoopPacket
 export sendCoverPacket
 export sendSurbReply
 export SURB

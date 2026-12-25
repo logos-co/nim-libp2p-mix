@@ -25,11 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          # Windows is intentionally not in the matrix yet:
-          # `tests/test_cover_traffic` crashes inside the
-          # `ConstantRateCoverTraffic cover_rate_fraction` suite on
-          # Windows runners (abrupt process exit, no test-fail output).
-          # Add Windows back once the underlying issue is fixed.
+          # Windows is not tested.
           - { os: linux, builder: ubuntu-22.04, cpu: amd64, cc: gcc }
           - { os: macos, builder: macos-15,     cpu: arm64, cc: clang }
         nim:

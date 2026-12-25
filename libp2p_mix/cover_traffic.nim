@@ -1,171 +1,193 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 # Copyright (c) Status Research & Development GmbH
 
-## Pluggable cover traffic interface and strategies for the Mix Protocol.
+## Pluggable cover traffic interface and the Poisson-rate emission strategy:
+## every locally originated message and loop packet leaves the node on a tick of
+## a clock that does not depend on its traffic. SURB replies and forwarded
+## packets are sent outside the clock.
 ##
-## Cover traffic ensures sender unobservability by emitting dummy Sphinx packets
-## at a constant rate, making it impossible for an observer to distinguish cover
-## traffic from locally originated messages.
-##
-## See Mix Cover Traffic specification sections 3-7.
+## Spec: https://lip.logos.co/anoncomms/raw/mix-cover-traffic.html
+## Section references of the form `§N` point there.
 
-import std/[deques, sequtils, tables]
-import chronicles, chronos, results, metrics
+import std/[deques, math, tables]
+import chronicles, chronos, results
 import libp2p/[multiaddress, peerid]
+import libp2p/crypto/crypto
 import libp2p/utils/heartbeat
-import ./delay, ./mix_metrics, ./sphinx
-export delay
+import ./sphinx
+
+when defined(enable_mix_benchmarks):
+  from std/times import Time
+  import ./benchmark
 
 logScope:
   topics = "libp2p mix covertraffic"
 
-# Callback types injected by MixProtocol to avoid circular dependency.
-# CoverTraffic lives in a separate module and cannot import MixProtocol
-# (that would create a circular import). The callbacks are the only way
-# to break this cycle while letting CoverTraffic build and send packets
-# through MixProtocol's infrastructure (nodePool, sphinx, spam protection).
+when defined(enable_mix_benchmarks):
+  type BenchmarkData* = object
+    ## When a real message was submitted, and its benchmark metadata.
+    startTime*: Time
+    metadata*: Metadata
+
 type
-  CoverPacketBuild* = object
-    packet*: seq[byte]
+  SlotKind* = enum
+    Tick ## A tick of the origination clock (§4.2 `TICK`)
+    Forward ## A packet forwarded as an intermediary, or a SURB reply (§4.2 `FORWARD`)
+
+  SlotClaim* = object ## A slot claimed from the slot pool in `epoch`.
+    kind: SlotKind
+    epoch: uint64
+
+  ReadyPacket* = object
+    ## A built packet waiting for the tick that carries it (§4.1, §5.2).
+    packet*: seq[byte] ## Serialized Sphinx packet, without its DoS protection proof
     firstHopPeerId*: PeerId
     firstHopAddr*: MultiAddress
-    proofToken*: seq[byte]
     recordsStaleAt*: Opt[Moment]
+      ## When the oldest record it was built from becomes older than the
+      ## rotation interval, none without a key ring
+    when defined(enable_mix_benchmarks):
+      benchmark*: Opt[BenchmarkData] ## None for a loop packet
 
-  BuildCoverPacketProc* = proc(epoch: uint64): Future[Result[CoverPacketBuild, string]] {.
-    async: (raises: [CancelledError])
-  .}
-  CoverProofResult* = object
-    packet*: seq[byte] ## The packet, with its proof appended if one was made
-    proofToken*: seq[byte] ## Opaque token of that proof, empty if none
+  # Callbacks avoid an import cycle.
+  BuildLoopProc* =
+    proc(): Future[Result[ReadyPacket, string]] {.async: (raises: [CancelledError]).}
+    ## Builds a loop packet. Failures are not logged or counted, because their
+    ## count depends on the node's real traffic (§9.2).
 
-  GenerateAndAppendCoverProofProc* = proc(
+  RebuildProc* = proc(): Result[ReadyPacket, string] {.gcsafe, raises: [].}
+    ## Builds a queued origination again from fresh records. It cannot suspend,
+    ## so no tick takes the origination meanwhile.
+
+  GenerateAndAppendProofProc* = proc(
     packet: seq[byte], epoch: uint64
-  ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).}
-    ## Generates and appends a cover proof when required, and returns its token.
-    ## Providers that precompute proofs may return the packet unchanged, with no
-    ## token.
+  ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).}
+    ## Appends to `packet` a proof made for `epoch`, the epoch of the tick's slot.
+    ## `epoch` is 0 until one has been announced.
 
-  SendCoverPacketProc* = proc(
-    peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], epoch: uint64
-  ): Future[Result[void, string]] {.async: (raises: [CancelledError]).}
+  SendOutcome* = enum
+    NotSent ## The packet may not have reached its first hop
+    Sent
 
-type
-  CoverPacket* = object
-    packet*: seq[byte]
-    firstHopPeerId*: PeerId
-    firstHopAddr*: MultiAddress
-    proofToken*: seq[byte] ## Opaque token from spam protection proof generation
-    recordsStaleAt*: Opt[Moment]
-      ## When the oldest record of its hops' keys becomes too old to use, none
-      ## without a key ring
+  SendPacketProc* = proc(ready: ReadyPacket, proved: seq[byte]): Future[SendOutcome] {.
+    async: (raises: [CancelledError])
+  .} ## Writes `proved`, the packet of `ready` with its proof, to its first hop.
 
-  ClaimResult* = object
-    success*: bool
-    reclaimedToken*: seq[byte] ## Proof token from discarded cover packet (empty if none)
+func earliest*(a, b: Opt[Moment]): Opt[Moment] {.raises: [].} =
+  ## The earlier of two optional moments, or the one that is set.
+  let first = a.valueOr:
+    return b
+  let second = b.valueOr:
+    return a
+  Opt.some(min(first, second))
 
 type SlotPool* = ref object
-  ## Manages the R-slot budget per epoch. All traffic types (cover, local
-  ## origination, forwarding) draw from the same pool.
-  epoch*: uint64
-  totalSlots: int
-  coverQueue: Deque[CoverPacket]
-  coverClaimed*: int
-  nonCoverClaimed*: int
+  ## The epoch's `R_node` rate-limit slots (§4.2). Ticks are counted apart from
+  ## forwards and SURB replies, each against its share.
+  epoch: uint64
+  originationShare: int
+  forwardingShare: int
+  nextForwardingShare: int ## Takes effect at the next `resetEpoch`
+  ticksClaimed: int
+  forwardsClaimed: int
 
-proc new*(T: typedesc[SlotPool], totalSlots: int): T =
-  doAssert totalSlots > 0, "SlotPool totalSlots must be greater than zero"
-  T(epoch: 0, totalSlots: totalSlots, coverQueue: initDeque[CoverPacket]())
+func originationShareFor*(baseSlots: int): int {.raises: [].} =
+  ## `floor(baseSlots / PathLength)`, the origination share of every node (§3).
+  doAssert baseSlots >= PathLength,
+    "baseSlots (" & $baseSlots & ") must be >= PathLength (" & $PathLength & ")"
+  baseSlots div PathLength
 
-proc beginEpoch*(pool: SlotPool, epoch: uint64) =
-  ## Clear stale cover packets and refill slots for the new epoch.
-  ## Precomputed packets from the previous epoch are discarded because
-  ## their proofs belong to the old epoch.
+func forwardingShareOf(totalSlots, originationShare: int): int {.raises: [].} =
+  doAssert originationShare > 0 and originationShare <= totalSlots,
+    "originationShare (" & $originationShare & ") must be in [1, totalSlots] ([1, " &
+      $totalSlots & "])"
+  totalSlots - originationShare
+
+proc new*(
+    T: typedesc[SlotPool], totalSlots: int, originationShare: int
+): T {.raises: [].} =
+  let forwardingShare = forwardingShareOf(totalSlots, originationShare)
+  T(
+    originationShare: originationShare,
+    forwardingShare: forwardingShare,
+    nextForwardingShare: forwardingShare,
+  )
+
+func totalSlots*(pool: SlotPool): int {.raises: [].} =
+  ## `R_node` in the current epoch.
+  pool.originationShare + pool.forwardingShare
+
+proc setNextTotalSlots*(pool: SlotPool, totalSlots: int) {.raises: [].} =
+  ## Changes `R_node` from the next epoch on. Only the forwarding share follows
+  ## it.
+  pool.nextForwardingShare = forwardingShareOf(totalSlots, pool.originationShare)
+
+proc setTotalSlots*(pool: SlotPool, totalSlots: int) {.raises: [].} =
+  ## Changes `R_node` at once, for a pool with no forwarding slot claimed yet.
+  pool.setNextTotalSlots(totalSlots)
+  pool.forwardingShare = pool.nextForwardingShare
+
+proc resetEpoch*(pool: SlotPool, epoch: uint64) {.raises: [].} =
+  ## Sets both claim counts to zero for a new epoch (§4.3). Ignores an epoch not
+  ## after the current one, which would refill used slots.
+  if epoch <= pool.epoch:
+    return
   pool.epoch = epoch
-  pool.coverQueue = initDeque[CoverPacket]()
-  pool.coverClaimed = 0
-  pool.nonCoverClaimed = 0
+  pool.forwardingShare = pool.nextForwardingShare
+  pool.ticksClaimed = 0
+  pool.forwardsClaimed = 0
 
-func availableSlots*(pool: SlotPool): int {.inline.} =
-  pool.totalSlots - pool.coverClaimed - pool.nonCoverClaimed
+proc claimSlot*(pool: SlotPool, kind: SlotKind): Opt[SlotClaim] {.raises: [].} =
+  ## A slot of `kind`, or none when the share of that kind is used up.
+  case kind
+  of Tick:
+    if pool.ticksClaimed >= pool.originationShare:
+      return Opt.none(SlotClaim)
+    pool.ticksClaimed += 1
+  of Forward:
+    if pool.forwardsClaimed >= pool.forwardingShare:
+      return Opt.none(SlotClaim)
+    pool.forwardsClaimed += 1
+  Opt.some(SlotClaim(kind: kind, epoch: pool.epoch))
 
-func hasAvailableSlots*(pool: SlotPool): bool {.inline.} =
-  pool.availableSlots > 0
+func epoch*(pool: SlotPool): uint64 {.raises: [].} =
+  pool.epoch
 
-proc claimSlotForCover*(pool: SlotPool): bool =
-  if not pool.hasAvailableSlots():
-    return false
-  pool.coverClaimed += 1
-  true
+func isCurrent*(pool: SlotPool, claim: SlotClaim): bool {.raises: [].} =
+  pool.epoch == claim.epoch
 
-proc claimSlot*(pool: SlotPool): ClaimResult =
-  ## Claim a slot for non-cover use. Free slots are taken first; a queued
-  ## cover packet is discarded only when every remaining slot is already
-  ## committed to the queue (Mix Cover Traffic spec §5.2). The discarded
-  ## packet's proof token is returned for reuse.
-  if not pool.hasAvailableSlots():
-    return ClaimResult(success: false)
+proc returnSlot*(pool: SlotPool, claim: SlotClaim) {.raises: [].} =
+  ## Returns the slot of a packet that was never written. Ignores a claim from
+  ## an earlier epoch, which counted against that epoch's share.
+  if not pool.isCurrent(claim):
+    return
+  case claim.kind
+  of Tick:
+    pool.ticksClaimed -= 1
+  of Forward:
+    pool.forwardsClaimed -= 1
 
-  var token: seq[byte]
-  if pool.coverQueue.len > 0 and pool.availableSlots <= pool.coverQueue.len:
-    let discarded = pool.coverQueue.popFirst()
-    token = discarded.proofToken
-  pool.nonCoverClaimed += 1
-  ClaimResult(success: true, reclaimedToken: token)
-
-proc unclaimSlot*(pool: SlotPool, claimEpoch: uint64) =
-  ## Refund a non-cover slot for a packet that never reached the wire.
-  ## Callers must ensure any proof generated for the packet is reclaimed
-  ## alongside, so claimed slots stay in step with consumed proof messageIds.
-  ## A claim from an earlier epoch died with that epoch's pool; refunding it
-  ## would free a slot in the current epoch and allow R+1 packets.
-  if pool.epoch == claimEpoch and pool.nonCoverClaimed > 0:
-    pool.nonCoverClaimed -= 1
-
-func totalSlots*(pool: SlotPool): int {.inline.} =
-  pool.totalSlots
-
-proc addPacket*(pool: SlotPool, pkt: CoverPacket): bool {.discardable.} =
-  ## Enqueue a pre-built cover packet. Fails when no free slot remains to
-  ## back it, preserving the invariant availableSlots >= queuedCount.
-  if pool.availableSlots <= pool.coverQueue.len:
-    return false
-  pool.coverQueue.addLast(pkt)
-  true
-
-func queuedCount*(pool: SlotPool): int {.inline.} =
-  pool.coverQueue.len
-
-proc dequeue*(pool: SlotPool): Opt[CoverPacket] {.inline.} =
-  if pool.coverQueue.len == 0:
-    return Opt.none(CoverPacket)
-  Opt.some(pool.coverQueue.popFirst())
+func availableSlots*(pool: SlotPool, kind: SlotKind): int {.raises: [].} =
+  ## Slots of `kind` left in the epoch. May be exported (§9.2), since forwards
+  ## and SURB replies share the `Forward` slots.
+  case kind
+  of Tick:
+    pool.originationShare - pool.ticksClaimed
+  of Forward:
+    pool.forwardingShare - pool.forwardsClaimed
 
 type
-  ValidateProofTokenProc* = proc(token: seq[byte]): bool {.gcsafe, raises: [].}
-    ## Callback to check if a prebuilt proof is still valid (e.g., Merkle root
-    ## still in the acceptable window). Returns true if valid, false if stale.
-
-  ReclaimProofTokenProc* = proc(token: seq[byte]) {.gcsafe, raises: [].}
-    ## Callback to return a proof token for reuse when a prebuilt cover packet
-    ## is discarded (e.g., due to stale Merkle root).
-
-  SampleSendDelayProc* = proc(): Delay {.gcsafe, raises: [].}
-    ## Callback to sample the pre-send delay applied between claiming a cover
-    ## emission and its first-hop write (Mix Cover Traffic spec §6.2). Without
-    ## it, cover would be the only packet class departing exactly on the
-    ## emission schedule.
+  OriginationFuture* = Future[Result[void, string]].Raising([CancelledError])
+    ## Completes when the origination has left on a tick, or failed to.
 
   CoverTraffic* = ref object of RootObj
-    ## Abstract base to allow alternate emission strategies (e.g. Poisson-Rate).
-    ## MixProtocol injects packet building and sending via callback procs.
+    ## Abstract base to allow alternate emission strategies. Builds, proves
+    ## and sends packets through the callbacks set on it.
     slotPool*: SlotPool
-    buildPacket: BuildCoverPacketProc
-    generateAndAppendProof: GenerateAndAppendCoverProofProc
-    sendPacket: SendCoverPacketProc
-    validateProofToken: ValidateProofTokenProc
-    reclaimProofToken: ReclaimProofTokenProc
-    sampleSendDelay: SampleSendDelayProc
+    buildLoop: BuildLoopProc
+    generateAndAppendProof: GenerateAndAppendProofProc
+    sendPacket: SendPacketProc
+    buildGate: AsyncSemaphore ## Held by one packet build at a time
 
 method start*(ct: CoverTraffic) {.base, async: (raises: [CancelledError]).} =
   raiseAssert "start must be implemented by concrete cover traffic types"
@@ -174,560 +196,690 @@ method stop*(ct: CoverTraffic) {.base, async: (raises: []).} =
   raiseAssert "stop must be implemented by concrete cover traffic types"
 
 method onEpochChange*(ct: CoverTraffic, epoch: uint64) {.base, gcsafe, raises: [].} =
-  while ct.slotPool.coverQueue.len > 0:
-    let packet = ct.slotPool.coverQueue.popFirst()
-    if packet.proofToken.len > 0 and ct.reclaimProofToken != nil:
-      ct.reclaimProofToken(packet.proofToken)
-  ct.slotPool.beginEpoch(epoch)
+  ct.slotPool.resetEpoch(epoch)
 
 method onCoverReceived*(ct: CoverTraffic) {.base, gcsafe, raises: [].} =
-  ## Diagnostics hook when a cover packet loops back (Mix Cover Traffic spec §11.2).
+  ## Called when a loop packet returns (§4.4). An override must not export the
+  ## count of returns (§9.2).
   discard
 
-proc setCoverPacketBuilder*(ct: CoverTraffic, builder: BuildCoverPacketProc) =
-  ct.buildPacket = builder
+method useExternalEpochs*(ct: CoverTraffic) {.base, gcsafe, raises: [].} =
+  ## Takes epoch changes only through `onEpochChange`, with no local timer. Call
+  ## it before `start`.
+  discard
 
-proc setCoverProofGenerator*(
-    ct: CoverTraffic, generator: GenerateAndAppendCoverProofProc
-) =
+method checkAccepting*(
+    ct: CoverTraffic
+): Result[void, string] {.base, gcsafe, raises: [].} =
+  ## The error `submit` would give any origination now, so a caller can check
+  ## before it builds one. A strategy that rejects originations overrides it.
+  ok()
+
+method submit*(
+    ct: CoverTraffic,
+    ready: ReadyPacket,
+    rebuild: Opt[RebuildProc] = Opt.none(RebuildProc),
+): Result[OriginationFuture, string] {.base, gcsafe, raises: [].} =
+  ## Queues a built origination for a tick (§5.2). `rebuild` renews it if its
+  ## records grow too old while it waits; without one, it then fails.
+  err("cover traffic strategy does not accept originations")
+
+method withdraw*(
+    ct: CoverTraffic, sent: OriginationFuture
+) {.base, gcsafe, raises: [].} =
+  ## Removes the queued origination that `sent` belongs to, if no tick has
+  ## taken it yet.
+  discard
+
+proc setLoopBuilder*(ct: CoverTraffic, builder: BuildLoopProc) {.raises: [].} =
+  ct.buildLoop = builder
+
+proc setProofGenerator*(
+    ct: CoverTraffic, generator: GenerateAndAppendProofProc
+) {.raises: [].} =
   ct.generateAndAppendProof = generator
 
-proc setProofTokenValidator*(ct: CoverTraffic, validator: ValidateProofTokenProc) =
-  ct.validateProofToken = validator
-
-proc setProofTokenReclaimer*(ct: CoverTraffic, reclaimer: ReclaimProofTokenProc) =
-  ## A node with spam protection must set a reclaimer. Without one, a cover packet
-  ## with a token keeps its slot when it is cancelled before its send.
-  ct.reclaimProofToken = reclaimer
-
-proc setCoverPacketSender*(ct: CoverTraffic, sender: SendCoverPacketProc) =
+proc setPacketSender*(ct: CoverTraffic, sender: SendPacketProc) {.raises: [].} =
   ct.sendPacket = sender
 
-proc setSendDelaySampler*(ct: CoverTraffic, sampler: SampleSendDelayProc) =
-  ct.sampleSendDelay = sampler
-
-proc generateAndAppendCoverProof(
-    ct: CoverTraffic, packet: seq[byte], epoch: uint64
-): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-  if ct.generateAndAppendProof.isNil:
-    return ok(CoverProofResult(packet: packet))
-  return await ct.generateAndAppendProof(packet, epoch)
-
-proc reclaimProvedToken(ct: CoverTraffic, proved: Result[CoverProofResult, string]) =
-  ## Reclaim the token of a proof made at transmission for a packet that is not sent.
-  if proved.isOk and proved.get().proofToken.len > 0 and ct.reclaimProofToken != nil:
-    ct.reclaimProofToken(proved.get().proofToken)
-
-proc applySendDelay(ct: CoverTraffic) {.async: (raises: [CancelledError]).} =
-  ## Pre-send hold before a cover transmission (Mix Cover Traffic spec §6.2).
-  if ct.sampleSendDelay != nil:
-    let delay = ct.sampleSendDelay()
-    if delay > NoDelay:
-      await sleepAsync(delay.toDuration)
-
-proc heldAcrossEpochBoundary(ct: CoverTraffic, claimEpoch: uint64): bool =
-  ## §6.2 discard rule: a packet whose pre-send hold crossed the epoch
-  ## boundary claimed its slot from a pool that has since been discarded, so
-  ## transmitting it would exceed the new epoch's budget.
-  if ct.slotPool.epoch == claimEpoch:
-    return false
-  trace "Discarding cover packet held across epoch boundary"
-  mix_cover_error.inc(labelValues = ["EPOCH_CROSSED"])
-  true
-
-const DefaultCoverRateFraction* = 0.7 ## The Logos Mixnet's f.
+const
+  DefaultRateLimit = 100 ## Default `R_node` and `R_base` per epoch (§7).
+  DefaultEpochDuration* = 10.seconds ## Default epoch duration `P` (§7).
+  DefaultSilentEpochTolerance* = 0.01
+    ## Default `ε_silent`, the bound on
+    ## `Pr[Poisson(P / μ_tick) > floor(R_base / L)]` (§7).
+  BuildYield = ZeroDuration
+    ## How long a build keeps the build gate after it ends: one turn of the
+    ## event loop, so a tick's proof runs between successive builds (§9.1).
 
 type CoverConf* = object
-  ## Cover traffic that `MixProtocol` builds and runs while the membership of
-  ## its spam protection is `Ready`. R is the membership's rate limit and P the
-  ## spam protection's epoch.
-  rateFraction*: float = DefaultCoverRateFraction
-    ## f, the share of R that cover and its forwarding use.
-  enablePrecomputation*: bool = true
-    ## Whether to pre-build cover packets in batches within each epoch.
-  precomputeBatchSize*: int = 0
-    ## Packets per pre-computation batch (0 = auto: f * R / (1 + L) / 10).
+  ## Cover traffic that `MixProtocol` builds, and runs while the membership of
+  ## its spam protection is `Ready` with a rate limit of at least `baseSlots`.
+  ## `R_node` is that rate limit and `P` the spam protection's epoch duration.
+  baseSlots*: int = DefaultRateLimit
+    ## `R_base`, the same on every node; sets the origination share.
+  tickMean*: Duration = ZeroDuration
+    ## `μ_tick`, the same on every node (ZeroDuration = derived).
+  silentEpochTolerance*: float64 = DefaultSilentEpochTolerance
+    ## `ε_silent`, in (0, 0.26), the same on every node.
+  queueLimit*: int = 0
+    ## Originations that may wait for a tick (0 = the mean tick count of one
+    ## epoch).
 
-type ConstantRateCoverTraffic* = ref object of CoverTraffic
-  ## Emits cover packets at a fixed interval derived from
-  ## `scaledSlots = max(1, floor(f * R))`, giving `((1 + L) * P) / scaledSlots`
-  ## seconds (with a 1 ms lower bound), where f is the `cover_rate_fraction`.
-  ## RECOMMENDED as the default strategy (Mix Cover Traffic spec §7.1).
-  emissionInterval: Duration
-  epochDuration: Duration
-  coverRateFraction: float
-  precomputeTarget: int
-  enablePrecomputation: bool
-  precomputeBatchSize: int
-  emissionLoop: Future[void]
-  precomputeLoop: Future[void]
-  epochTimerLoop: Future[void]
-  pendingEmissions: Table[uint64, Future[void]]
-    ## In-flight emitCoverPacket futures, cancelled on stop. Keyed so
-    ## removal on completion is O(1).
-  nextEmissionId: uint64
-  emissionEpochEvent: AsyncEvent
-  precomputeEpochEvent: AsyncEvent
-  useInternalEpochTimer: bool
-  running: bool
+static:
+  doAssert DefaultRateLimit >= PathLength,
+    "DefaultRateLimit (" & $DefaultRateLimit & ") must be >= PathLength (" & $PathLength &
+      ")"
 
-const MaxPendingCoverEmissions = 32
+proc gate(ct: CoverTraffic): AsyncSemaphore {.raises: [].} =
+  ## The build gate, created on first use so every strategy has one.
+  if ct.buildGate.isNil:
+    ct.buildGate = newAsyncSemaphore(1)
+  ct.buildGate
+
+proc tryEnterBuildGate(ct: CoverTraffic): bool {.raises: [].} =
+  ct.gate().tryAcquire()
+
+proc enterBuildGate(
+    ct: CoverTraffic
+): Future[void] {.async: (raises: [CancelledError], raw: true).} =
+  ct.gate().acquire()
+
+proc leaveBuildGate(ct: CoverTraffic) {.raises: [].} =
+  try:
+    ct.gate().release()
+  except AsyncSemaphoreError as e:
+    raiseAssert "build gate left without entering it: " & e.msg
+
+template withBuildGate*(cover: Opt[CoverTraffic], build: untyped) =
+  ## Runs `build` once no other build holds the build gate of `cover`, and keeps
+  ## the gate for `BuildYield` after it. Without cover traffic it runs directly.
+  let gated = cover.get(nil)
+  if not gated.isNil:
+    # `acquire` allocates a future even when the gate is free. A release hands
+    # the gate to the oldest waiter, so builds keep the order they arrived in.
+    if not gated.tryEnterBuildGate():
+      await gated.enterBuildGate()
+  try:
+    build
+    if not gated.isNil:
+      await sleepAsync(BuildYield)
+  finally:
+    if not gated.isNil:
+      gated.leaveBuildGate()
+
+template withBuildGate*(ct: CoverTraffic, build: untyped) =
+  withBuildGate(Opt.some(CoverTraffic(ct)), build)
+
+func poissonTailAbove(mean: float64, s: int): float64 {.raises: [].} =
+  ## `Pr[Poisson(mean) > s]` for `mean > 0`.
+  # Each term is computed in log space, because `exp(-mean)` underflows to
+  # zero for a mean above about 745.
+  let logMean = ln(mean)
+  var cdf = 0.0
+  for k in 0 .. s:
+    cdf += exp(float64(k) * logMean - mean - lgamma(float64(k + 1)))
+  max(0.0, 1.0 - cdf)
+
+func checkSilentEpochTolerance(silentEpochTolerance: float64) {.raises: [].} =
+  # `Pr[Poisson(s) > s]` is at least 0.264, at `s = 1`, so below 0.26 a mean
+  # equal to the share is always rejected.
+  doAssert silentEpochTolerance > 0.0 and silentEpochTolerance < 0.26,
+    "silentEpochTolerance (" & $silentEpochTolerance & ") must be in (0, 0.26)"
+
+func maxMeanTicksPerEpoch(
+    originationShare: int, silentEpochTolerance: float64
+): int {.raises: [].} =
+  ## Largest whole mean tick count per epoch whose Poisson count exceeds
+  ## `originationShare` with probability at most `silentEpochTolerance` (§3, §7).
+  doAssert originationShare > 0,
+    "originationShare (" & $originationShare & ") must be > 0"
+  checkSilentEpochTolerance(silentEpochTolerance)
+  # The tail grows with the mean, so bisect between an admitted mean `low` and
+  # a rejected mean `high`, the share (`checkSilentEpochTolerance`).
+  var low = 0
+  var high = originationShare
+  while high - low > 1:
+    let mid = (low + high) div 2
+    if poissonTailAbove(float64(mid), originationShare) <= silentEpochTolerance:
+      low = mid
+    else:
+      high = mid
+  low
+
+func supplyTargetFor(
+    meanTicksPerEpoch: float64, originationShare: int, silentEpochTolerance: float64
+): int {.raises: [].} =
+  ## The loop supply target, from 1 to `originationShare`: the smallest count that
+  ## an epoch's ticks exceed with probability at most `silentEpochTolerance` (§9.1).
+  # One pass over the Poisson terms, each from the one before. The terms are
+  # kept in log space, as in `poissonTailAbove`.
+  let logMean = ln(meanTicksPerEpoch)
+  var logTerm = -meanTicksPerEpoch
+  var cdf = exp(logTerm)
+  for count in 1 ..< originationShare:
+    logTerm += logMean - ln(float64(count))
+    cdf += exp(logTerm)
+    if 1.0 - cdf <= silentEpochTolerance:
+      return count
+  originationShare
+
+proc warnIfShareExceeded(
+    meanTicksPerEpoch: float64,
+    share: int,
+    tickMean: Duration,
+    silentEpochTolerance: float64,
+) {.raises: [].} =
+  # A separate proc, because the constructor takes a typedesc: it is generic
+  # and would expand this log statement in the caller's module.
+  if poissonTailAbove(meanTicksPerEpoch, share) > silentEpochTolerance:
+    warn "Tick mean exceeds the origination share in more epochs than the silent-epoch tolerance",
+      tickMean, originationShare = share, tolerance = silentEpochTolerance
+
+type
+  Origination = ref object ## An entry of the origination queue (§5.2).
+    ready: ReadyPacket
+    rebuild: Opt[RebuildProc]
+    sent: OriginationFuture
+    queued: bool ## False once a tick takes it, or it leaves the queue otherwise
+
+  PoissonRateCoverTraffic* = ref object of CoverTraffic
+    ## Emits one packet on every tick of a Poisson origination clock (§5.1).
+    rng: Rng
+    tickMean: Duration
+    queueLimit: int
+    loopBuildRetryBackoff: Duration
+      ## Wait before retrying a failed loop build: `μ_tick`, since no tick needs a
+      ## loop sooner on average. A field, so tests can shorten it.
+    supplyTarget: int
+      ## Loops held built ahead of the ticks (§9.1). At 0, a tick with nothing
+      ## waiting builds its loop on demand, which delays it (§8.1).
+    epochDuration: Duration
+    queue: Deque[Origination]
+    loopSupply: Deque[ReadyPacket]
+    pendingTicks: int
+    writes: Table[uint, FutureBase] ## Tick writes in flight, by future id
+    tickEvent: AsyncEvent
+    supplyEvent: AsyncEvent
+    rebuildEvent: AsyncEvent
+    clockLoop: Future[void]
+    tickLoop: Future[void]
+    supplyLoop: Future[void]
+    rebuildLoop: Future[void]
+    epochTimerLoop: Future[void]
+    useInternalEpochTimer: bool
+    running: bool
+    stopping: Future[void].Raising([CancelledError])
+      ## Completes when a `stop` in progress has ended every loop and every
+      ## tick write in flight, and cleared the queues
+    silentTicks: int
 
 proc new*(
-    T: typedesc[ConstantRateCoverTraffic],
-    totalSlots: int = 100,
-    epochDuration: Duration = 60.seconds,
-    coverRateFraction: float = 0.7,
-    enablePrecomputation: bool = false,
-    precomputeBatchSize: int = 0,
-    useInternalEpochTimer: bool = true,
-): T =
-  ## Parameters:
-  ##   totalSlots: R (rate limit budget per epoch)
-  ##   epochDuration: P (epoch duration)
-  ##   coverRateFraction: f ∈ (0.0, 1.0], scales the cover emission rate
-  ##     relative to the maximum safe rate R / ((1+L) * P).
-  ##     Default (0.7) reserves ~30% headroom for forwarding variance.
-  ##   enablePrecomputation: whether to pre-build cover packets in batches
-  ##   precomputeBatchSize: packets per batch (0 = auto: f * R / (1+L) / 10)
-  ##   useInternalEpochTimer: false when SpamProtection provides OnEpochChange
-  doAssert totalSlots > 0, "totalSlots (R) must be positive"
-  doAssert epochDuration > Duration.default, "epochDuration (P) must be positive"
-  doAssert coverRateFraction > 0.0 and coverRateFraction <= 1.0,
-    "coverRateFraction (f) must be in (0.0, 1.0]"
-  doAssert precomputeBatchSize >= 0, "precomputeBatchSize must be non-negative"
+    T: typedesc[PoissonRateCoverTraffic],
+    totalSlots: int = DefaultRateLimit,
+    baseSlots: int = DefaultRateLimit,
+    epochDuration: Duration = DefaultEpochDuration,
+    tickMean: Duration = ZeroDuration,
+    queueLimit: int = 0,
+    silentEpochTolerance: float64 = DefaultSilentEpochTolerance,
+    rng: Rng,
+): T {.raises: [].} =
+  ## `totalSlots` is `R_node` and `epochDuration` is `P`. See `CoverConf` for
+  ## `baseSlots`, `tickMean`, `silentEpochTolerance` and `queueLimit`.
+  doAssert totalSlots > 0, "totalSlots (" & $totalSlots & ") must be > 0"
+  doAssert baseSlots > 0 and baseSlots <= totalSlots,
+    "baseSlots (" & $baseSlots & ") must be in [1, totalSlots] ([1, " & $totalSlots &
+      "])"
+  doAssert epochDuration > ZeroDuration,
+    "epochDuration (" & $epochDuration & ") must be > 0"
+  doAssert tickMean >= ZeroDuration, "tickMean (" & $tickMean & ") must be >= 0"
+  doAssert queueLimit >= 0, "queueLimit (" & $queueLimit & ") must be >= 0"
+  checkSilentEpochTolerance(silentEpochTolerance)
+  doAssert not rng.isNil, "rng must not be nil"
 
-  # Effective cover budget after `cover_rate_fraction` scaling: floor(f * R).
-  # Clamped to at least 1 so very small f values don't produce a zero divisor.
-  let scaledSlots = max(1, (totalSlots.float * coverRateFraction).int)
-
-  # Time between consecutive cover emissions: ((1 + L) * P) / scaledSlots,
-  # clamped to at least 1 ms to guard against overly tight scheduling for large R.
-  # Approximates the continuous rate ((1 + L) * P) / (f * R); differs when
-  # floor(f * R) < 1 or when f * R is non-integer.
-  let emissionInterval =
-    max(1.milliseconds, epochDuration * (1 + PathLength) div scaledSlots)
-
-  # Expected cover emissions per epoch at equilibrium: scaledSlots / (1 + L),
-  # clamped to at least 1 packet. The remaining slots in R are consumed by
-  # forwarding and local origination. Approximates (f * R) / (1 + L) with
-  # integer floor applied at each step.
-  let precomputeTarget = max(1, scaledSlots div (1 + PathLength))
-
-  # Default batch size = 10% of precomputeTarget (at least 1), so pre-computation
-  # spreads across ~10 batches per epoch.
-  let batchSize =
-    if precomputeBatchSize > 0:
-      precomputeBatchSize
+  let share = originationShareFor(baseSlots)
+  # A derived mean comes from a whole tick count, which the truncated
+  # division of the epoch by it would not give back exactly.
+  let (mean, meanTicksPerEpoch) =
+    if tickMean > ZeroDuration:
+      (tickMean, float64(epochDuration.nanoseconds) / float64(tickMean.nanoseconds))
     else:
-      max(1, precomputeTarget div 10)
+      # The tick mean of §7.
+      let ticks = maxMeanTicksPerEpoch(share, silentEpochTolerance)
+      doAssert ticks > 0,
+        "origination share (" & $share &
+          ") admits no tick rate within the silent-epoch tolerance; raise baseSlots"
+      (epochDuration div ticks, float64(ticks))
+
+  warnIfShareExceeded(meanTicksPerEpoch, share, mean, silentEpochTolerance)
+
+  let supplyTarget = supplyTargetFor(meanTicksPerEpoch, share, silentEpochTolerance)
 
   T(
-    slotPool: SlotPool.new(totalSlots),
-    emissionInterval: emissionInterval,
+    slotPool: SlotPool.new(totalSlots, share),
+    rng: rng,
+    tickMean: mean,
+    queueLimit:
+      if queueLimit > 0:
+        queueLimit
+      else:
+        max(1, int(ceil(meanTicksPerEpoch))),
+    loopBuildRetryBackoff: mean,
+    supplyTarget: supplyTarget,
     epochDuration: epochDuration,
-    coverRateFraction: coverRateFraction,
-    precomputeTarget: precomputeTarget,
-    enablePrecomputation: enablePrecomputation,
-    precomputeBatchSize: batchSize,
-    pendingEmissions: initTable[uint64, Future[void]](),
-    emissionEpochEvent: newAsyncEvent(),
-    precomputeEpochEvent: newAsyncEvent(),
-    useInternalEpochTimer: useInternalEpochTimer,
-    running: false,
+    queue: initDeque[Origination](),
+    loopSupply: initDeque[ReadyPacket](),
+    tickEvent: newAsyncEvent(),
+    supplyEvent: newAsyncEvent(),
+    rebuildEvent: newAsyncEvent(),
+    useInternalEpochTimer: true,
   )
 
-proc unclaimCoverSlot(ct: ConstantRateCoverTraffic) =
-  ## Return a cover slot on build failure, or on a cancel before the send, so
-  ## it can be retried within the same epoch. Send failures do NOT unclaim —
-  ## the proof/messageId was already consumed and cannot be reused.
-  if ct.slotPool.coverClaimed > 0:
-    ct.slotPool.coverClaimed -= 1
+proc sampleGap(ct: PoissonRateCoverTraffic): Duration {.raises: [].} =
+  ## Exponential gap with mean `μ_tick`, independent of every previous gap and
+  ## of whether anything is waiting (§5.1 step 1).
+  const Float64MantissaBits = 53
+  let rand53 = ct.rng.generate(uint64) shr (64 - Float64MantissaBits)
+  let u = (float64(rand53) + 0.5) / float64(1'u64 shl Float64MantissaBits)
+  nanoseconds(int64(-ln(u) * float64(ct.tickMean.nanoseconds)))
 
-proc refundCancelledCover(
-    ct: ConstantRateCoverTraffic,
-    claimEpoch: uint64,
-    buildToken: seq[byte],
-    proofGen: Future[Result[CoverProofResult, string]],
-) {.async: (raises: []).} =
-  ## Refund a cover packet that was cancelled before its send. A proof can still
-  ## finish after the cancel, so this procedure cancels the proof generation and
-  ## waits for it to end. The slot goes back in the epoch of its claim, and only
-  ## when no message ID stays spent. With a reclaimer, the packet must have a
-  ## token, which goes back too. With no reclaimer, the packet must have no token.
-  await proofGen.cancelAndWait()
-  var proofToken: seq[byte]
-  if proofGen.completed():
-    let proved = proofGen.value()
-    if proved.isOk:
-      proofToken = proved.get().proofToken
-  let hasToken = buildToken.len > 0 or proofToken.len > 0
-  if ct.reclaimProofToken != nil:
-    for token in [buildToken, proofToken]:
-      if token.len > 0:
-        ct.reclaimProofToken(token)
-  let refund =
-    if ct.reclaimProofToken == nil:
-      not hasToken
-    else:
-      hasToken
-  if refund and ct.slotPool.epoch == claimEpoch:
-    ct.unclaimCoverSlot()
+func proofAllowance(ct: PoissonRateCoverTraffic): Duration {.raises: [].} =
+  ## How long before its records grow too old a packet is too old for a tick:
+  ## `P / R_node`, the mean proving time that §5.1 allows.
+  # A slower proof and the first-hop dial fall within the grace window `G` (Mix
+  # Key Rotation spec §2).
+  ct.epochDuration div ct.slotPool.totalSlots
 
-proc buildAndSendOnDemand(
-    ct: ConstantRateCoverTraffic, claimEpoch: uint64
+func takeBy(
+    ct: PoissonRateCoverTraffic, ready: ReadyPacket
+): Opt[Moment] {.raises: [].} =
+  ## The last moment a tick may take `ready` and still send it before its records
+  ## grow too old, or none when they never do (§5.1 step 3).
+  let staleAt = ready.recordsStaleAt.valueOr:
+    return Opt.none(Moment)
+  Opt.some(staleAt - ct.proofAllowance)
+
+func tooOldForTick(
+    ct: PoissonRateCoverTraffic, ready: ReadyPacket, now: Moment
+): bool {.raises: [].} =
+  let takeBy = ct.takeBy(ready).valueOr:
+    return false
+  now >= takeBy
+
+proc waitUntil(
+    event: AsyncEvent, deadline: Opt[Moment]
 ) {.async: (raises: [CancelledError]).} =
-  ## Build and send on demand after a stale prebuilt proof. The hold has elapsed.
-  let built = (await ct.buildPacket(claimEpoch)).valueOr:
-    # beginEpoch already reset coverClaimed when the epoch changed.
-    if not ct.heldAcrossEpochBoundary(claimEpoch):
-      trace "Failed to build cover packet", err = error
-      mix_cover_error.inc(labelValues = ["BUILD_FAILED"])
-      ct.unclaimCoverSlot()
+  let at = deadline.valueOr:
+    await event.wait()
     return
-  let proofFut = ct.generateAndAppendCoverProof(built.packet, claimEpoch)
-  try:
-    await allFutures(proofFut)
-  except CancelledError as e:
-    await ct.refundCancelledCover(claimEpoch, built.proofToken, proofFut)
-    raise e
-  let provedRes = proofFut.value()
-  if ct.heldAcrossEpochBoundary(claimEpoch):
-    if built.proofToken.len > 0 and ct.reclaimProofToken != nil:
-      ct.reclaimProofToken(built.proofToken)
-    ct.reclaimProvedToken(provedRes)
-    return
-  if provedRes.isErr:
-    debug "Failed to prove cover packet", err = provedRes.error
-    mix_cover_error.inc(labelValues = ["SEND_FAILED"])
-    return
+  let now = Moment.now()
+  if at > now:
+    discard await event.wait().withTimeout(at - now)
 
-  (
-    await ct.sendPacket(
-      built.firstHopPeerId, built.firstHopAddr, provedRes.get().packet, claimEpoch
-    )
-  ).isOkOr:
-    debug "Failed to send cover packet", err = error
-    mix_cover_error.inc(labelValues = ["SEND_FAILED"])
-    return
+proc prove(
+    ct: PoissonRateCoverTraffic, ready: ReadyPacket, claim: SlotClaim
+): Future[Opt[seq[byte]]] {.async: (raises: [CancelledError]).} =
+  ## The tick's packet with its proof appended, or none when the proof fails: the
+  ## tick is then silent and its slot stays claimed (§4.2, §5.1 step 4).
+  let proved = (await ct.generateAndAppendProof(ready.packet, claim.epoch)).valueOr:
+    debug "Failed to prove tick packet", err = error
+    ct.silentTicks += 1
+    return Opt.none(seq[byte])
+  Opt.some(proved)
 
-  mix_cover_emitted.inc(labelValues = ["on_demand"])
+proc complete(item: Origination, res: Result[void, string]) {.raises: [].} =
+  ## Completes the origination's send, unless its sender has given up on it.
+  if not item.sent.finished:
+    item.sent.complete(res)
 
-proc buildOnDemandOverlapped(
-    ct: ConstantRateCoverTraffic, claimEpoch: uint64
+proc writeOrigination(
+    ct: PoissonRateCoverTraffic, item: Origination, proved: seq[byte]
 ) {.async: (raises: [CancelledError]).} =
-  ## Build and prove on demand while the pre-send hold elapses.
-  let hold =
-    if ct.sampleSendDelay != nil:
-      let d = ct.sampleSendDelay()
-      if d > NoDelay: d.toDuration else: ZeroDuration
-    else:
-      ZeroDuration
-  let delayFut = sleepAsync(hold)
-  let preparationStartTime = Moment.now()
-  let buildFut = ct.buildPacket(claimEpoch)
-  defer:
-    await cancelAndWait(buildFut, delayFut)
-  let builtRes = await buildFut
-
-  if builtRes.isErr:
+  let outcome =
     try:
-      await delayFut
+      await ct.sendPacket(item.ready, proved)
     except CancelledError as e:
-      if ct.slotPool.epoch == claimEpoch:
-        ct.unclaimCoverSlot()
+      item.complete(Result[void, string].err("Cover traffic stopped"))
       raise e
-    # beginEpoch already reset coverClaimed when the epoch changed.
-    if not ct.heldAcrossEpochBoundary(claimEpoch):
-      trace "Failed to build cover packet", err = builtRes.error
-      mix_cover_error.inc(labelValues = ["BUILD_FAILED"])
-      ct.unclaimCoverSlot()
+  case outcome
+  of NotSent:
+    item.complete(Result[void, string].err("Failed to send to the first hop"))
+  of Sent:
+    item.complete(Result[void, string].ok())
+
+proc track(ct: PoissonRateCoverTraffic, write: FutureBase) {.raises: [].} =
+  ## Keeps a tick's write until it finishes, so `stop` can end it.
+  # Not limited, because a limit would make a tick wait for an earlier tick's
+  # dial (§5.1).
+  if write.finished:
     return
-
-  let built = builtRes.get()
-  var preparationTimeMs: int64
-  let proofFut = (
-    proc(): Future[Result[CoverProofResult, string]] {.
-        async: (raises: [CancelledError])
-    .} =
-      let res = await ct.generateAndAppendCoverProof(built.packet, claimEpoch)
-      preparationTimeMs = (Moment.now() - preparationStartTime).milliseconds
-      return res
-  )()
-  defer:
-    await proofFut.cancelAndWait()
-  try:
-    await allFutures(proofFut, delayFut)
-  except CancelledError as e:
-    await ct.refundCancelledCover(claimEpoch, built.proofToken, proofFut)
-    raise e
-
-  if hold > ZeroDuration and preparationTimeMs > hold.milliseconds:
-    warn "Cover packet preparation time exceeds sampled sender delay",
-      preparationTimeMs,
-      sampledDelay = hold,
-      hint = "Increase the minimum delay floor or reduce proof generation time"
-
-  let provedRes = proofFut.value()
-  if ct.heldAcrossEpochBoundary(claimEpoch):
-    if built.proofToken.len > 0 and ct.reclaimProofToken != nil:
-      ct.reclaimProofToken(built.proofToken)
-    ct.reclaimProvedToken(provedRes)
-    return
-
-  if provedRes.isErr:
-    debug "Failed to prove cover packet", err = provedRes.error
-    mix_cover_error.inc(labelValues = ["SEND_FAILED"])
-    return
-
-  let sendRes = await ct.sendPacket(
-    built.firstHopPeerId, built.firstHopAddr, provedRes.get().packet, claimEpoch
+  let id = write.id
+  ct.writes[id] = write
+  write.addCallback(
+    proc(_: pointer) {.gcsafe, raises: [].} =
+      ct.writes.del(id)
   )
-  if sendRes.isErr:
-    debug "Failed to send cover packet", err = sendRes.error
-    mix_cover_error.inc(labelValues = ["SEND_FAILED"])
+
+proc removeAt(queue: var Deque[Origination], index: int): Origination {.raises: [].} =
+  ## Removes the origination at `index`, keeping the others in order.
+  let item = queue[index]
+  if index == 0:
+    discard queue.popFirst()
   else:
-    mix_cover_emitted.inc(labelValues = ["on_demand"])
+    for i in index ..< queue.len - 1:
+      queue[i] = queue[i + 1]
+    discard queue.popLast()
+  item.queued = false
+  item
 
-proc emitCoverPacket*(
-    ct: ConstantRateCoverTraffic
+proc takeOrigination(
+    ct: PoissonRateCoverTraffic, now: Moment
+): Opt[Origination] {.raises: [].} =
+  ## The first queued origination whose records are current (§5.1 step 3). One
+  ## whose records are too old keeps its place and is rebuilt (§5.2).
+  var index = -1
+  for i in 0 ..< ct.queue.len:
+    if not ct.tooOldForTick(ct.queue[i].ready, now):
+      index = i
+      break
+  if ct.queue.len > 0 and index != 0:
+    ct.rebuildEvent.fire()
+  if index < 0:
+    return Opt.none(Origination)
+  Opt.some(ct.queue.removeAt(index))
+
+func rejectTooOld(
+    ct: PoissonRateCoverTraffic, built: Result[ReadyPacket, string], now: Moment
+): Result[ReadyPacket, string] {.raises: [].} =
+  ## `built`, or an error when even its fresh records are too old for a tick.
+  let ready = ?built
+  if ct.tooOldForTick(ready, now):
+    return err("Records too old for a tick")
+  ok(ready)
+
+proc takeLoop(
+    ct: PoissonRateCoverTraffic, now: Moment
+): Future[Result[ReadyPacket, string]] {.async: (raises: [CancelledError]).} =
+  ## A held loop packet whose records are current, else one built on demand
+  ## (§5.1 step 3.b).
+  while ct.loopSupply.len > 0:
+    let held = ct.loopSupply.popFirst()
+    if not ct.tooOldForTick(held, now):
+      return ok(held)
+  ct.rejectTooOld(await ct.buildLoop(), Moment.now())
+
+proc serveLoop(
+    ct: PoissonRateCoverTraffic, claim: SlotClaim, now: Moment
 ) {.async: (raises: [CancelledError]).} =
-  doAssert ct.buildPacket != nil, "buildPacket callback must be set before emitting"
-  doAssert ct.sendPacket != nil, "sendPacket callback must be set before emitting"
+  ## Carries a loop packet on the tick.
+  # Refills the supply only once the write has started or the tick is silent, so
+  # no build delays a loop tick: a real tick would not wait for one.
+  defer:
+    ct.supplyEvent.fire()
+  let built =
+    try:
+      await ct.takeLoop(now)
+    except CancelledError as e:
+      # No proof has used the slot yet.
+      ct.slotPool.returnSlot(claim)
+      raise e
+  # A failed build keeps its slot, so the free slots do not reveal it.
+  let ready = built.valueOr:
+    return
+  let proved = (await ct.prove(ready, claim)).valueOr:
+    return
+  if not ct.running:
+    return
+  ct.track(ct.sendPacket(ready, proved))
 
-  if ct.enablePrecomputation and ct.slotPool.queuedCount > 0:
-    if not ct.slotPool.claimSlotForCover():
-      mix_slot_claim_rejected.inc(labelValues = ["cover"])
-      return
-    let pktOpt = ct.slotPool.dequeue()
-    if pktOpt.isSome:
-      let pkt = pktOpt.get()
-      let claimEpoch = ct.slotPool.epoch
-      # A pre-built packet whose records became too old is rebuilt before it is
-      # sent (Mix Key Rotation spec §5).
-      if pkt.recordsStaleAt.isSome and Moment.now() > pkt.recordsStaleAt.get():
-        trace "Prebuilt cover packet uses stale records, rebuilding on-demand"
-        mix_cover_error.inc(labelValues = ["STALE_RECORDS"])
-        if pkt.proofToken.len > 0 and ct.reclaimProofToken != nil:
-          ct.reclaimProofToken(pkt.proofToken)
-        await ct.buildOnDemandOverlapped(claimEpoch)
-        return
-      let delayFut = ct.applySendDelay()
-      let proofFut = ct.generateAndAppendCoverProof(pkt.packet, claimEpoch)
-      defer:
-        await cancelAndWait(proofFut, delayFut)
-      try:
-        await allFutures(proofFut, delayFut)
-      except CancelledError as e:
-        await ct.refundCancelledCover(claimEpoch, pkt.proofToken, proofFut)
-        raise e
-
-      let provedRes = proofFut.value()
-      if ct.heldAcrossEpochBoundary(claimEpoch):
-        if pkt.proofToken.len > 0 and ct.reclaimProofToken != nil:
-          ct.reclaimProofToken(pkt.proofToken)
-        ct.reclaimProvedToken(provedRes)
-        return
-
-      if provedRes.isErr:
-        debug "Failed to prove pre-built cover packet", err = provedRes.error
-        mix_cover_error.inc(labelValues = ["SEND_FAILED"])
-        return
-
-      # Validate after the hold so the proof staleness window stays minimal.
-      if ct.validateProofToken != nil and pkt.proofToken.len > 0 and
-          not ct.validateProofToken(pkt.proofToken):
-        trace "Prebuilt cover packet has stale proof, rebuilding on-demand"
-        mix_cover_error.inc(labelValues = ["STALE_PROOF"])
-        if ct.reclaimProofToken != nil:
-          ct.reclaimProofToken(pkt.proofToken)
-        ct.reclaimProvedToken(provedRes)
-        await ct.buildAndSendOnDemand(claimEpoch)
-        return
-
-      (
-        await ct.sendPacket(
-          pkt.firstHopPeerId, pkt.firstHopAddr, provedRes.get().packet, claimEpoch
-        )
-      ).isOkOr:
-        debug "Failed to send pre-built cover packet", err = error
-        mix_cover_error.inc(labelValues = ["SEND_FAILED"])
-        return
-      mix_cover_emitted.inc(labelValues = ["prebuilt"])
-      return
-
-  if ct.slotPool.claimSlotForCover():
-    let claimEpoch = ct.slotPool.epoch
-    await ct.buildOnDemandOverlapped(claimEpoch)
-
-proc runEmissionLoop(
-    ct: ConstantRateCoverTraffic
+proc serveOrigination(
+    ct: PoissonRateCoverTraffic, item: Origination, claim: SlotClaim
 ) {.async: (raises: [CancelledError]).} =
-  var nextTick = Moment.now() + ct.emissionInterval
+  ## Carries a waiting real origination on the tick.
+  let proved =
+    try:
+      await ct.prove(item.ready, claim)
+    except CancelledError as e:
+      item.complete(Result[void, string].err("Cover traffic stopped"))
+      raise e
+  let packet = proved.valueOr:
+    item.complete(
+      Result[void, string].err("Failed to generate the DoS protection proof")
+    )
+    return
+  if not ct.running:
+    item.complete(Result[void, string].err("Cover traffic stopped"))
+    return
+  ct.track(ct.writeOrigination(item, packet))
+
+proc serveTick(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  ## Carries a waiting real origination on the tick, else a loop packet (§5.1
+  ## steps 2 to 5).
+  let claim = ct.slotPool.claimSlot(Tick).valueOr:
+    ct.silentTicks += 1
+    return
+  let now = Moment.now()
+  let item = ct.takeOrigination(now).valueOr:
+    await ct.serveLoop(claim, now)
+    return
+  await ct.serveOrigination(item, claim)
+
+proc runClock(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  ## The origination clock. Ticks are scheduled on absolute times, so the
+  ## process stays Poisson however long each tick takes to serve.
+  var next = Moment.now()
   while ct.running:
-    if not ct.slotPool.hasAvailableSlots():
-      ct.emissionEpochEvent.clear()
-      await ct.emissionEpochEvent.wait()
-      nextTick = Moment.now()
-
+    next = next + ct.sampleGap()
     let now = Moment.now()
-    if now < nextTick:
-      await sleepAsync(nextTick - now)
+    if next > now:
+      await sleepAsync(next - now)
+    ct.pendingTicks += 1
+    ct.tickEvent.fire()
 
-    # Run the emission (§6.2 hold included) without awaiting it, so a hold
-    # longer than the interval cannot compress the gap between consecutive
-    # transmits down to the hold itself.
-    if ct.pendingEmissions.len < MaxPendingCoverEmissions:
-      let id = ct.nextEmissionId
-      ct.nextEmissionId.inc()
-      let fut = ct.emitCoverPacket()
-      ct.pendingEmissions[id] = fut
-      fut.addCallback(
-        proc(_: pointer) {.gcsafe, raises: [].} =
-          ct.pendingEmissions.del(id)
-      )
-    else:
-      mix_cover_error.inc(labelValues = ["PENDING_LIMIT"])
-    nextTick = nextTick + ct.emissionInterval
-
-proc runPrecomputeLoop(
-    ct: ConstantRateCoverTraffic
-) {.async: (raises: [CancelledError]).} =
-  ## Builds cover packets in batches and adds them to the coverQueue for the
-  ## current epoch (same-epoch precomputation).
-  ##
-  ## Packets are built with proofs for the current epoch so their proof tokens
-  ## can be reclaimed if the packet is discarded before sending.
+proc runTicks(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  ## Proves ticks one at a time, in the order they fire. None is dropped or
+  ## merged (§5.1).
   while ct.running:
-    let currentEpoch = ct.slotPool.epoch
-    let targetCount = ct.precomputeTarget
-    var built = 0
-
-    while built + ct.slotPool.queuedCount < targetCount and ct.running:
-      if ct.slotPool.epoch != currentEpoch:
-        trace "Epoch changed during pre-computation, aborting",
-          startedEpoch = currentEpoch, currentEpoch = ct.slotPool.epoch
-        break
-
-      let batchEnd =
-        min(built + ct.precomputeBatchSize, targetCount - ct.slotPool.queuedCount)
-      var batchFailed = false
-      while built < batchEnd:
-        let coverBuild = (await ct.buildPacket(currentEpoch)).valueOr:
-          debug "Pre-computation: failed to build cover packet", err = error
-          mix_cover_error.inc(labelValues = ["BUILD_FAILED"])
-          batchFailed = true
-          break
-        if not ct.running or ct.slotPool.epoch != currentEpoch:
-          if ct.reclaimProofToken != nil and coverBuild.proofToken.len > 0:
-            ct.reclaimProofToken(coverBuild.proofToken)
-          break
-        let added = ct.slotPool.addPacket(
-          CoverPacket(
-            packet: coverBuild.packet,
-            firstHopPeerId: coverBuild.firstHopPeerId,
-            firstHopAddr: coverBuild.firstHopAddr,
-            proofToken: coverBuild.proofToken,
-            recordsStaleAt: coverBuild.recordsStaleAt,
-          )
-        )
-        if not added:
-          trace "No free slot to back pre-built cover packet, pausing pre-computation"
-          if ct.reclaimProofToken != nil and coverBuild.proofToken.len > 0:
-            ct.reclaimProofToken(coverBuild.proofToken)
-          batchFailed = true
-          break
-        built += 1
-        mix_cover_precomputed.inc()
-        # Yield per packet so other async tasks can proceed
-        await sleepAsync(1.milliseconds)
-
-      if batchFailed:
-        break
-
-      # Longer yield between batches
-      await sleepAsync(10.milliseconds)
-
-    trace "Pre-computation complete", epoch = currentEpoch, totalBuilt = built
-
-    # If epoch changed during precomputation, the event was already fired
-    # (via onEpochChange → fire). Don't clear+wait or we'd skip an epoch.
-    if ct.slotPool.epoch != currentEpoch:
+    if ct.pendingTicks == 0:
+      ct.tickEvent.clear()
+      await ct.tickEvent.wait()
       continue
+    ct.pendingTicks -= 1
+    await ct.serveTick()
 
-    ct.precomputeEpochEvent.clear()
-    await ct.precomputeEpochEvent.wait()
+proc removeSent(queue: var Deque[Origination], sent: OriginationFuture) {.raises: [].} =
+  ## Removes the origination that `sent` belongs to.
+  for i in 0 ..< queue.len:
+    if queue[i].sent == sent:
+      discard queue.removeAt(i)
+      return
 
-proc runEpochTimer(ct: ConstantRateCoverTraffic) {.async: (raises: [CancelledError]).} =
-  ## Fallback epoch timer when no SpamProtection provides OnEpochChange.
-  var epochCounter: uint64 = 0
+proc fail(
+    ct: PoissonRateCoverTraffic, item: Origination, reason: string
+) {.raises: [].} =
+  ct.queue.removeSent(item.sent)
+  item.complete(Result[void, string].err(reason))
+
+proc runRebuilds(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  ## Rebuilds each queued origination once its records are too old for a tick.
+  ## One that cannot be rebuilt fails (§5.1 step 3, §5.2).
+  while ct.running:
+    ct.rebuildEvent.clear()
+    let now = Moment.now()
+    # Collected first, because the queue may change while a rebuild waits for
+    # the build gate.
+    var tooOld: seq[Origination]
+    var nextTakeBy = Opt.none(Moment)
+    for item in ct.queue:
+      if ct.tooOldForTick(item.ready, now):
+        tooOld.add(item)
+      else:
+        nextTakeBy = earliest(nextTakeBy, ct.takeBy(item.ready))
+
+    for item in tooOld:
+      let rebuild = item.rebuild.valueOr:
+        if item.queued:
+          ct.fail(item, "Records grew too old while queued")
+        continue
+      ct.withBuildGate:
+        # A tick or a withdrawal may have taken it while the gate was held.
+        block rebuildItem:
+          if not item.queued:
+            break rebuildItem
+          let ready = ct.rejectTooOld(rebuild(), Moment.now()).valueOr:
+            ct.fail(item, "Failed to rebuild: " & error)
+            break rebuildItem
+          item.ready = ready
+          nextTakeBy = earliest(nextTakeBy, ct.takeBy(ready))
+
+    await ct.rebuildEvent.waitUntil(nextTakeBy)
+
+proc runSupply(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  ## Keeps the loop supply at its target (§9.1), and discards held packets too
+  ## old for a tick (§5.1 step 3, Mix Key Rotation spec §5).
+  # The earliest moment a held packet may become too old. Ticks take packets
+  # from the supply, so it can be earlier than any held packet's.
+  var nextTakeBy = Opt.none(Moment)
+  while ct.running:
+    ct.supplyEvent.clear()
+    let now = Moment.now()
+    if nextTakeBy.get(Moment.high()) <= now:
+      nextTakeBy = Opt.none(Moment)
+      for _ in 0 ..< ct.loopSupply.len:
+        let held = ct.loopSupply.popFirst()
+        if not ct.tooOldForTick(held, now):
+          nextTakeBy = earliest(nextTakeBy, ct.takeBy(held))
+          ct.loopSupply.addLast(held)
+
+    while ct.loopSupply.len < ct.supplyTarget:
+      var built: Result[ReadyPacket, string]
+      ct.withBuildGate:
+        built = ct.rejectTooOld(await ct.buildLoop(), Moment.now())
+      let ready = built.valueOr:
+        await sleepAsync(ct.loopBuildRetryBackoff)
+        continue
+      nextTakeBy = earliest(nextTakeBy, ct.takeBy(ready))
+      ct.loopSupply.addLast(ready)
+
+    await ct.supplyEvent.waitUntil(nextTakeBy)
+
+proc runEpochTimer(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  ## Advances the epochs every `P`. Numbering goes on from the current epoch,
+  ## so a restart never announces that epoch again.
+  var epochCounter = ct.slotPool.epoch
   heartbeat "Cover traffic epoch timer", ct.epochDuration, sleepFirst = true:
     epochCounter += 1
     ct.onEpochChange(epochCounter)
 
-method onEpochChange*(
-    ct: ConstantRateCoverTraffic, epoch: uint64
-) {.gcsafe, raises: [].} =
-  procCall CoverTraffic(ct).onEpochChange(epoch)
-  ct.emissionEpochEvent.fire()
-  ct.precomputeEpochEvent.fire()
+method useExternalEpochs*(ct: PoissonRateCoverTraffic) {.gcsafe, raises: [].} =
+  ct.useInternalEpochTimer = false
 
-method start*(ct: ConstantRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+method checkAccepting*(
+    ct: PoissonRateCoverTraffic
+): Result[void, string] {.gcsafe, raises: [].} =
+  if not ct.running:
+    return err("Origination clock is not running")
+  if ct.queue.len >= ct.queueLimit:
+    return err("Origination queue is full")
+  ok()
+
+method submit*(
+    ct: PoissonRateCoverTraffic,
+    ready: ReadyPacket,
+    rebuild: Opt[RebuildProc] = Opt.none(RebuildProc),
+): Result[OriginationFuture, string] {.gcsafe, raises: [].} =
+  ?ct.checkAccepting()
+
+  let sent = OriginationFuture.init("PoissonRateCoverTraffic.submit")
+  let item = Origination(ready: ready, rebuild: rebuild, sent: sent, queued: true)
+  ct.queue.addLast(item)
+  if ready.recordsStaleAt.isSome:
+    # The rebuild loop sleeps until the earliest moment a queued origination
+    # becomes too old for a tick.
+    ct.rebuildEvent.fire()
+  ok(sent)
+
+method withdraw*(
+    ct: PoissonRateCoverTraffic, sent: OriginationFuture
+) {.gcsafe, raises: [].} =
+  ct.queue.removeSent(sent)
+
+method start*(ct: PoissonRateCoverTraffic) {.async: (raises: [CancelledError]).} =
+  # A cancelled loop runs until its next await, so wait for the previous run to
+  # end. `join` keeps a cancelled `start` from cancelling that stop.
+  while not ct.stopping.isNil:
+    await ct.stopping.join()
   if ct.running:
     return
 
-  doAssert ct.buildPacket != nil, "buildPacket callback must be set before start"
+  doAssert ct.buildLoop != nil, "buildLoop callback must be set before start"
   doAssert ct.sendPacket != nil, "sendPacket callback must be set before start"
+  doAssert ct.generateAndAppendProof != nil,
+    "generateAndAppendProof callback must be set before start"
 
   ct.running = true
-
-  ct.emissionLoop = ct.runEmissionLoop()
-
-  if ct.enablePrecomputation:
-    ct.precomputeLoop = ct.runPrecomputeLoop()
+  ct.tickLoop = ct.runTicks()
+  ct.clockLoop = ct.runClock()
+  ct.rebuildLoop = ct.runRebuilds()
+  ct.supplyLoop = ct.runSupply()
 
   if ct.useInternalEpochTimer:
     ct.epochTimerLoop = ct.runEpochTimer()
 
   debug "Cover traffic started",
-    interval = ct.emissionInterval,
-    precomputation = ct.enablePrecomputation,
+    tickMean = ct.tickMean,
+    originationShare = ct.slotPool.originationShare,
+    queueLimit = ct.queueLimit,
     internalEpochTimer = ct.useInternalEpochTimer
 
-proc cancelIfNotNil(fut: Future[void]) {.async: (raises: []).} =
-  if not fut.isNil:
-    await fut.cancelAndWait()
+proc failQueued(queue: var Deque[Origination], reason: string) {.raises: [].} =
+  while queue.len > 0:
+    let item = queue.popFirst()
+    item.queued = false
+    item.complete(Result[void, string].err(reason))
 
-method stop*(ct: ConstantRateCoverTraffic) {.async: (raises: []).} =
+method stop*(ct: PoissonRateCoverTraffic) {.async: (raises: []).} =
+  ## Returns once every loop and every tick write in flight has ended.
+  # A `start` that waited for the same `stop` may have begun a new run, which
+  # this call then stops.
+  while not ct.stopping.isNil:
+    await noCancel ct.stopping.join()
   if not ct.running:
     return
   ct.running = false
-  await cancelIfNotNil(ct.emissionLoop)
-  await cancelIfNotNil(ct.precomputeLoop)
-  await cancelIfNotNil(ct.epochTimerLoop)
-  ct.emissionLoop = nil
-  ct.precomputeLoop = nil
+  # Failed before the waits below, which last as long as a proof that ignores
+  # cancellation.
+  ct.queue.failQueued("Cover traffic stopped")
+  let stopping =
+    Future[void].Raising([CancelledError]).init("PoissonRateCoverTraffic.stop")
+  ct.stopping = stopping
+  var cancelled: seq[FutureBase]
+  for loop in [
+    ct.clockLoop, ct.tickLoop, ct.supplyLoop, ct.rebuildLoop, ct.epochTimerLoop
+  ]:
+    if not loop.isNil:
+      cancelled.add(loop.cancelAndWait())
+  await noCancel allFutures(cancelled)
+  # The tick loop has ended, so no tick starts another write. A write leaves the
+  # table on a later turn, so the table does not change during this loop.
+  var ended: seq[FutureBase]
+  for write in ct.writes.values:
+    ended.add(write.cancelAndWait())
+  await noCancel allFutures(ended)
+  # Cleared once the loops have ended, because a cancelled loop still runs
+  # until its next await and may add a loop packet to the supply.
+  ct.clockLoop = nil
+  ct.tickLoop = nil
+  ct.supplyLoop = nil
+  ct.rebuildLoop = nil
   ct.epochTimerLoop = nil
-  let pending = toSeq(ct.pendingEmissions.values)
-  ct.pendingEmissions.clear()
-  if pending.len > 0:
-    await noCancel allFutures(pending.mapIt(it.cancelAndWait()))
+  ct.pendingTicks = 0
+  ct.loopSupply.clear()
+  ct.stopping = nil
+  stopping.complete()
   trace "Cover traffic stopped"
 
-func emissionInterval*(ct: ConstantRateCoverTraffic): Duration =
-  ct.emissionInterval
-
-func precomputeBatchSize*(ct: ConstantRateCoverTraffic): int =
-  ct.precomputeBatchSize
-
-func enablePrecomputation*(ct: ConstantRateCoverTraffic): bool =
-  ct.enablePrecomputation
-
-func coverRateFraction*(ct: ConstantRateCoverTraffic): float =
-  ct.coverRateFraction
-
-func isRunning*(ct: ConstantRateCoverTraffic): bool =
-  ct.running
-
-func pendingEmissionCount*(ct: ConstantRateCoverTraffic): int =
-  ct.pendingEmissions.len
+func silentTicks*(ct: PoissonRateCoverTraffic): int {.raises: [].} =
+  ## Ticks silent because the origination share was used up or a proof failed,
+  ## not because a loop build failed. May be exported (§9.2).
+  ct.silentTicks

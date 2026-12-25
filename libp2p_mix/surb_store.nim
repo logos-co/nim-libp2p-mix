@@ -59,6 +59,7 @@ type
     maxCreds: int
     purgeInterval: Duration
     purgeLoop: Future[void]
+    countsHidden: bool
 
   SurbSession* = ref object
     ## Handle to the credentials registered for one send. Carries just enough
@@ -66,6 +67,15 @@ type
     ## Nothing in the store points back here, so this introduces no cycle.
     store: SurbStore
     igroup: SURBIdentifierGroup
+
+proc hideCounts*(s: SurbStore) {.raises: [].} =
+  ## Stops exporting the store's counts through metrics and logs, as
+  ## `MixProtocol.countsHidden` describes.
+  s.countsHidden = true
+
+proc exportActive(s: SurbStore) {.raises: [].} =
+  if not s.countsHidden:
+    mix_surb_creds_active.set(s.creds.len.int64)
 
 proc wipe*(creds: var ConnCreds) =
   ## Make the reply keys unrecoverable (Mix Key Rotation spec §7).
@@ -121,7 +131,7 @@ proc purgeExpired*(s: SurbStore, now: Moment = Moment.now()): int =
   s.sweepThreshold = max(MinSweepThreshold, s.creds.len * 2)
   s.rebuildIfSparse()
 
-  if expired.len > 0:
+  if expired.len > 0 and not s.countsHidden:
     mix_surb_creds_expired.inc(expired.len.int64)
     mix_surb_creds_active.set(s.creds.len.int64)
     trace "Purged expired SURB credentials",
@@ -154,7 +164,8 @@ proc add*(
     # Reject rather than evict: evicting would destroy credentials belonging
     # to an unrelated in-flight request, turning memory pressure into a
     # correctness failure for a peer that did nothing wrong.
-    mix_surb_creds_rejected.inc()
+    if not s.countsHidden:
+      mix_surb_creds_rejected.inc()
     return err(
       "SURB credential store at capacity (" & $s.maxCreds &
         "); too many replies outstanding"
@@ -165,7 +176,7 @@ proc add*(
   entry[] = move(creds)
   s.creds[id] = entry
   s.peakLen = max(s.peakLen, s.creds.len)
-  mix_surb_creds_active.set(s.creds.len.int64)
+  s.exportActive()
   ok()
 
 proc get*(
@@ -183,7 +194,7 @@ proc release*(s: SurbStore, id: SURBIdentifier) =
   s.creds.withValue(id, c):
     c.igroup.members.excl(id)
   s.wipeAndDel(id)
-  mix_surb_creds_active.set(s.creds.len.int64)
+  s.exportActive()
 
 proc release*(s: SurbStore, igroup: SURBIdentifierGroup) =
   ## Idempotent, so releasing twice or after expiry is safe.
@@ -192,7 +203,7 @@ proc release*(s: SurbStore, igroup: SURBIdentifierGroup) =
   for id in igroup.members:
     s.wipeAndDel(id)
   igroup.members.clear()
-  mix_surb_creds_active.set(s.creds.len.int64)
+  s.exportActive()
 
 func igroup*(s: SurbSession): SURBIdentifierGroup {.inline.} =
   s.igroup
@@ -211,12 +222,12 @@ proc clear*(s: SurbStore) =
   s.creds.clear()
   s.peakLen = 0
   s.sweepThreshold = MinSweepThreshold
-  mix_surb_creds_active.set(0)
+  s.exportActive()
 
 proc purgeLoopProc(s: SurbStore) {.async: (raises: [CancelledError]).} =
   heartbeat "SURB creds purge", s.purgeInterval, sleepFirst = true:
     let purged = s.purgeExpired()
-    if purged > 0:
+    if purged > 0 and not s.countsHidden:
       trace "Purged expired SURB credentials (idle backstop)",
         count = purged, remaining = s.creds.len
 

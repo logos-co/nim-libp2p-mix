@@ -15,7 +15,10 @@ import ../utils
 const SurbHoldCodec = "/mix/test/surb-hold"
 
 proc setupExit(
-    destHandler: LPProtoHandler, replies: ref int, holdTime = 100.milliseconds
+    destHandler: LPProtoHandler,
+    replies: ref int,
+    holdTime = 100.milliseconds,
+    countsHidden = false,
 ): Future[tuple[exit, dest: Switch, layer: ExitLayer, destHop: Hop]] {.async.} =
   ## An exit with a configurable SURB hold time, and a destination that runs
   ## destHandler for SurbHoldCodec.
@@ -38,6 +41,7 @@ proc setupExit(
       replies[] += 1,
     behaviors,
     surbHoldTime = Opt.some(holdTime),
+    countsHidden = countsHidden,
   )
   let destHop = Hop.init(
     multiAddrToBytes(dest.peerInfo.peerId, dest.peerInfo.addrs[0]).expect("dest hop")
@@ -78,6 +82,7 @@ suite "Exit SURB hold time":
       await exit.stop()
       await dest.stop()
 
+    let expired = errorCount("ExitLayer", "SURB_EXPIRED")
     let start = Moment.now()
     await layer
       .onMessage(SurbHoldCodec, @[1.byte], destHop, @[SURB(key: @[2.byte])])
@@ -85,6 +90,30 @@ suite "Exit SURB hold time":
     check:
       replies[] == 0
       Moment.now() - start >= 100.milliseconds
+      errorCount("ExitLayer", "SURB_EXPIRED") == expired + 1
+
+  asyncTest "an exit with hidden counts leaves the SURB expiry metric unchanged":
+    let replies = new int
+    let respond = newAsyncEvent()
+    let (exit, dest, layer, destHop) = await setupExit(
+      proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+        await respond.wait()
+      ,
+      replies,
+      countsHidden = true,
+    )
+    defer:
+      respond.fire()
+      await exit.stop()
+      await dest.stop()
+    let expired = errorCount("ExitLayer", "SURB_EXPIRED")
+
+    await layer
+      .onMessage(SurbHoldCodec, @[1.byte], destHop, @[SURB(key: @[2.byte])])
+      .wait(2.seconds)
+    check:
+      replies[] == 0
+      errorCount("ExitLayer", "SURB_EXPIRED") == expired
 
 suite "Exit SURB ownership":
   asyncTest "automatic replies only use unclaimed SURBs":

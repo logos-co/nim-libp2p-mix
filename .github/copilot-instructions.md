@@ -18,7 +18,7 @@ This package was extracted from `nim-libp2p`’s `libp2p/protocols/mix/` tree so
 This implementation tracks Logos LIPs published at https://lip.logos.co (the spec is authoritative; code follows the spec):
 
 - **LIBP2P-MIX (LIP-99)** — core mix protocol, Sphinx packet construction & handling
-- **Mix Cover Traffic** — constant-rate cover traffic, slot accounting, epoch handling
+- **Mix Cover Traffic** — Poisson origination clock, slot accounting, epoch handling
 - **RLN DoS Protection for Mixnet (LIP-144)** — per-hop RLN proof, membership tree
 - **Mix DoS Protection** — abstract spam-protection interface
 
@@ -33,7 +33,7 @@ nim-libp2p-mix/
 │   ├── mix_protocol.nim       # Core mix protocol (mounts on a libp2p Switch)
 │   ├── sphinx.nim             # Sphinx packet format + LIONESS payload encryption
 │   ├── lioness.nim            # LIONESS primitive
-│   ├── cover_traffic.nim      # Constant-rate cover-traffic generator
+│   ├── cover_traffic.nim      # Poisson origination clock, slot pool and loop supply
 │   ├── delay_strategy.nim     # Per-hop delay strategies
 │   ├── fragmentation.nim      # Packet fragmentation
 │   ├── pool.nim               # Mix node pool / route selection
@@ -99,7 +99,7 @@ The repo also sets up import paths and includes `nimble.paths` when present (gen
 |------|---------|
 | `-d:libp2p_mix_experimental_exit_is_dest` | Allow exit nodes to also be the message destination. Enabled by default in `libp2p_mix.nimble`. |
 | `-d:metrics` | Enable Prometheus-style metric counters (test-time default). |
-| `-d:enable_mix_benchmarks` | Compile in benchmark/timing helpers from `libp2p_mix/benchmark.nim` (if present). |
+| `-d:enable_mix_benchmarks` | Compile in benchmark/timing helpers from `libp2p_mix/benchmark.nim` (if present). A benchmark build logs each message it sends or handles and writes its metadata before every packet, so it must not run in a deployment. |
 
 ---
 

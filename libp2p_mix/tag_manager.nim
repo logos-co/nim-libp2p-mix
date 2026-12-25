@@ -34,6 +34,7 @@ type
     purgeInterval: Duration
     purgeLoop: Future[void]
     capacityWarningEmitted: bool
+    countsHidden: bool
 
 proc len*(tm: TagManager): int {.inline.} =
   ## Returns the number of tags currently stored.
@@ -44,6 +45,11 @@ func tagTTL*(tm: TagManager): Duration {.inline.} =
   ## (SURB credentials must expire no later than the replay tag that
   ## protects the same reply).
   tm.tagTTL
+
+proc hideCounts*(tm: TagManager) {.raises: [].} =
+  ## Stops logging the number of tags, which is the number of packets received,
+  ## as `MixProtocol.countsHidden` describes.
+  tm.countsHidden = true
 
 proc purgeExpiredTags*(tm: TagManager, now: Moment = Moment.now()): int =
   ## Remove tags that have expired.
@@ -59,7 +65,7 @@ proc purgeLoopProc(tm: TagManager) {.async: (raises: [CancelledError]).} =
   ## Periodically purges expired tags using the heartbeat pattern.
   heartbeat "Tag purge", tm.purgeInterval, sleepFirst = true:
     let purged = tm.purgeExpiredTags()
-    if purged > 0:
+    if purged > 0 and not tm.countsHidden:
       trace "Purged expired replay tags", count = purged, remaining = tm.len
 
 proc start*(tm: TagManager) =

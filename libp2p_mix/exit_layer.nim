@@ -32,6 +32,7 @@ type ExitLayer* = object
   onReplyDialer: OnReplyDialer
   destReadBehaviors: TableRef[string, DestReadBehavior]
   surbHoldTime: Opt[Duration]
+  countsHidden: bool
 
 proc init*(
     T: typedesc[ExitLayer],
@@ -39,14 +40,17 @@ proc init*(
     onReplyDialer: OnReplyDialer,
     destReadBehaviors: TableRef[string, DestReadBehavior],
     surbHoldTime: Opt[Duration] = Opt.none(Duration),
-): T =
+    countsHidden = false,
+): T {.raises: [].} =
   ## surbHoldTime bounds how long received SURBs are held before the reply is
-  ## sent; none holds them until the destination responds.
+  ## sent; none holds them until the destination responds. `countsHidden` is
+  ## `MixProtocol.countsHidden`.
   ExitLayer(
     switch: switch,
     onReplyDialer: onReplyDialer,
     destReadBehaviors: destReadBehaviors,
     surbHoldTime: surbHoldTime,
+    countsHidden: countsHidden,
   )
 
 proc untilSurbsExpire(self: ExitLayer, receivedAt: Moment): Duration {.raises: [].} =
@@ -69,8 +73,8 @@ proc reply(
   if surbs.len == 0:
     return
   if self.untilSurbsExpire(receivedAt) == ZeroDuration:
-    debug "SURBs expired before the reply was sent"
-    mix_messages_error.inc(labelValues = ["ExitLayer", "SURB_EXPIRED"])
+    self.countsHidden.countError("ExitLayer", "SURB_EXPIRED"):
+      debug "SURBs expired before the reply was sent"
     return
 
   let replyConn = MixReplyConnection.new(surbs, self.replyDialerCbFactory())
@@ -81,8 +85,8 @@ proc reply(
     # MixReplyConnection.write (also sink) take ownership without a copy.
     await replyConn.write(move(response))
   except LPStreamError as exc:
-    error "could not reply", description = exc.msg
-    mix_messages_error.inc(labelValues = ["ExitLayer", "REPLY_FAILED"])
+    self.countsHidden.countError("ExitLayer", "REPLY_FAILED"):
+      error "could not reply", description = exc.msg
 
 proc runHandler(
     self: ExitLayer, codec: string, message: seq[byte], surbs: seq[SURB]
@@ -101,10 +105,12 @@ proc runHandler(
       except CancelledError as e:
         raise e
       except CatchableError as e:
-        error "Error during execution of MixProtocol handler: ", err = e.msg
+        if not self.countsHidden:
+          error "Error during execution of MixProtocol handler: ", err = e.msg
 
   if not hasHandler:
-    error "Handler doesn't exist", codec = codec
+    if not self.countsHidden:
+      error "Handler doesn't exist", codec = codec
     return
 
   let response = exitConn.getResponse()
@@ -126,13 +132,13 @@ proc fwdRequest(
 
   let receivedAt = Moment.now()
   if destination == Hop():
-    error "no destination available"
-    mix_messages_error.inc(labelValues = ["Exit", "NO_DESTINATION"])
+    self.countsHidden.countError("Exit", "NO_DESTINATION"):
+      error "no destination available"
     return
 
   let (destPeerId, destAddr) = destination.get().bytesToMultiAddr().valueOr:
-      error "Failed to convert bytes to multiaddress", err = error
-      mix_messages_error.inc(labelValues = ["Exit", "INVALID_DEST"])
+      self.countsHidden.countError("Exit", "INVALID_DEST"):
+        error "Failed to convert bytes to multiaddress", err = error
       return
 
   var response: seq[byte]
@@ -146,7 +152,8 @@ proc fwdRequest(
 
     if surbs.len != 0:
       if not self.destReadBehaviors.hasKey(codec):
-        error "No destReadBehavior registered for codec", codec
+        if not self.countsHidden:
+          error "No destReadBehavior registered for codec", codec
         return
 
       var behavior: DestReadBehavior
@@ -169,16 +176,16 @@ proc fwdRequest(
       else:
         response = rawResponse
   except LPStreamError as exc:
-    error "Stream error while writing to next hop: ", err = exc.msg
-    mix_messages_error.inc(labelValues = ["ExitLayer", "LPSTREAM_ERR"])
+    self.countsHidden.countError("ExitLayer", "LPSTREAM_ERR"):
+      error "Stream error while writing to next hop: ", err = exc.msg
     return
   except DialFailedError as exc:
-    error "Failed to dial next hop: ", err = exc.msg
-    mix_messages_error.inc(labelValues = ["ExitLayer", "DIAL_FAILED"])
+    self.countsHidden.countError("ExitLayer", "DIAL_FAILED"):
+      error "Failed to dial next hop: ", err = exc.msg
     return
   except AsyncTimeoutError:
-    debug "SURBs expired before the destination responded"
-    mix_messages_error.inc(labelValues = ["ExitLayer", "SURB_EXPIRED"])
+    self.countsHidden.countError("ExitLayer", "SURB_EXPIRED"):
+      debug "SURBs expired before the destination responded"
     return
   except CancelledError as exc:
     raise exc
@@ -193,8 +200,10 @@ proc onMessage*(
     surbs: seq[SURB],
 ) {.async: (raises: [CancelledError]).} =
   if destination == Hop():
-    trace "onMessage - exit is destination", codec
+    if not self.countsHidden:
+      trace "onMessage - exit is destination", codec
     await self.runHandler(codec, message, surbs)
   else:
-    trace "onMessage - exit is not destination", codec
+    if not self.countsHidden:
+      trace "onMessage - exit is not destination", codec
     await self.fwdRequest(codec, message, destination, surbs)

@@ -3,8 +3,10 @@
 
 {.used.}
 
-import chronos
-import libp2p_mix/[curve25519, delay, serialization, sphinx, surb_store, tag_manager]
+import chronos, metrics
+import
+  libp2p_mix/
+    [curve25519, delay, mix_metrics, serialization, sphinx, surb_store, tag_manager]
 import ./tools/[crypto, unittest]
 
 proc makeId(seed: int): SURBIdentifier =
@@ -198,6 +200,36 @@ suite "SURB Store":
     # Doubling the threshold after each sweep keeps this logarithmic; a
     # per-insert sweep would be ~20_000.
     check store.sweepCount < 32
+
+  for scenario in [false, true]:
+    let hidden = scenario
+    test "a store updates its metrics unless it hides its counts, hidden=" & $hidden:
+      if hidden:
+        store.hideCounts()
+      let active = mix_surb_creds_active.value()
+      defer:
+        mix_surb_creds_active.set(active)
+      mix_surb_creds_active.set(-1)
+      let expired = mix_surb_creds_expired.value()
+      let rejected = mix_surb_creds_rejected.value()
+
+      let small =
+        SurbStore.new(ttl = chronos.minutes(30), maxCreds = 1, autoStart = false)
+      if hidden:
+        small.hideCounts()
+      let firstGroup = small.newGroup(base)
+      small.add(makeId(1), makeCreds(firstGroup), base).expect("first credential fits")
+      check small.add(makeId(2), makeCreds(small.newGroup(base)), base).isErr()
+      small.clear()
+
+      let igroup = store.newGroup(base)
+      store.add(makeId(3), makeCreds(igroup), base).expect("credential fits")
+      check store.purgeExpired(base + chronos.hours(1)) == 1
+      let counted = (if hidden: 0.0 else: 1.0)
+      check:
+        mix_surb_creds_active.value() == (if hidden: -1.0 else: 0.0)
+        mix_surb_creds_expired.value() == expired + counted
+        mix_surb_creds_rejected.value() == rejected + counted
 
   test "clear drops everything":
     let igroup = store.newGroup(base)

@@ -7,8 +7,8 @@ import chronos, results, sequtils
 import std/[importutils, tables]
 import libp2p/[protocols/protocol, peerid, switch, builders, varint, dialer]
 import libp2p_mix
-import libp2p_mix/[exit_connection, mix_node, mix_protocol, multiaddr, serialization]
-import libp2p_mix/cover_traffic
+import libp2p_mix/[mix_node, mix_protocol, multiaddr, serialization, sphinx]
+import libp2p_mix/cover_traffic {.all.}
 import libp2p_mix/delay_strategy
 import libp2p_mix/spam_protection
 
@@ -16,6 +16,8 @@ import ../tools/[lifecycle, unittest, crypto]
 import ../[utils, spam_protection_impl]
 
 privateAccess(MixProtocol)
+privateAccess(PoissonRateCoverTraffic)
+privateAccess(SlotPool)
 
 const
   TestCodec = "/mix/test/slot-refund/1.0.0"
@@ -43,106 +45,20 @@ proc setupCountingNodes(
     result.nodes.add(node)
     result.spam.add(spam)
 
-proc attachCover(node: MixProtocol): ConstantRateCoverTraffic =
-  ## Cover is attached after the forward message so that only the packets under
-  ## test consume slots. The timer stays off: epochs change when a test says so.
-  result = ConstantRateCoverTraffic.new(totalSlots = 4, useInternalEpochTimer = false)
-  result.onEpochChange(1)
-  node.coverTraffic = Opt.some(CoverTraffic(result))
+proc attachCover(node: MixProtocol): PoissonRateCoverTraffic =
+  ## A slot pool for the forwards under test. The clock stays off, and epochs
+  ## change when a test says so.
+  # Set after `init`, so no cover callbacks are wired and the exit layer and
+  # SURB store keep their counts; the tests here need only the slot pool.
+  let ct = newManualClock(totalSlots = 4 * PathLength, epoch = 1)
+  node.coverTraffic = Opt.some(CoverTraffic(ct))
+  ct
 
-proc firstHop(nodes: seq[MixProtocol], surb: SURB): MixProtocol =
-  let (peerId, _) = surb.hop.get().bytesToMultiAddr().expect("valid SURB hop")
-  nodes.filterIt(it.switch.peerInfo.peerId == peerId)[0]
+func forwardsClaimed(ct: PoissonRateCoverTraffic): int =
+  ct.slotPool.forwardingShare - ct.slotPool.availableSlots(Forward)
 
-proc requestSurb(
-    nodes: seq[MixProtocol]
-): Future[tuple[surb: SURB, conn: Connection]] {.async.} =
-  ## Starts the nodes and sends one request from the first node to the last,
-  ## returning the SURB that the last node received with it.
-  let surbs = newAsyncQueue[SURB]()
-  nodes[^1].switch.mount(
-    LPProtocol.new(
-      codecs = @[TestCodec],
-      handler = proc(
-          conn: Connection, proto: string
-      ) {.async: (raises: [CancelledError]).} =
-        try:
-          discard await conn.readLp(1024)
-          await surbs.put(MixExitConnection(conn).takeSURBs()[0])
-        except LPStreamError as exc:
-          raiseAssert exc.msg
-      ,
-    )
-  )
-  await startNodes(nodes)
-
-  let conn = nodes[0]
-    .toConnection(
-      MixDestination.exitNode(nodes[^1].switch.peerInfo.peerId),
-      TestCodec,
-      MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
-    )
-    .expect("could not build connection")
-  await conn.writeLp(@[1.byte])
-  return (await surbs.get().wait(5.seconds), conn)
-
-suite "Slot refund - SURB reply":
-  asyncTeardown:
-    checkTrackers()
-
-  asyncTest "failed first dial refunds the slot and reclaims the proof":
-    let (nodes, spam) = setupCountingNodes(10)
-    let (surb, conn) = await nodes.requestSurb()
-    defer:
-      await conn.close()
-      await stopNodes(nodes)
-    let ct = nodes[^1].attachCover()
-
-    await nodes.firstHop(surb).switch.stop()
-    let reclaimedBefore = spam[^1].reclaimCount
-
-    check (await nodes[^1].sendSurbReply(surb, ReplyPayload)).isErr
-    check ct.slotPool.nonCoverClaimed == 0
-    check spam[^1].reclaimCount == reclaimedBefore + 1
-
-  asyncTest "failure after a write attempt keeps the slot and the proof spent":
-    ## The next hop may hold a packet whose write reported an error, so
-    ## reissuing its messageId would risk an RLN double-signal.
-    let (nodes, spam) = setupCountingNodes(10)
-    let (surb, conn) = await nodes.requestSurb()
-    defer:
-      await conn.close()
-      await stopNodes(nodes)
-    let ct = nodes[^1].attachCover()
-
-    # A successful reply caches the connection, so the next send writes to it
-    check (await nodes[^1].sendSurbReply(surb, ReplyPayload)).isOk
-    await nodes.firstHop(surb).switch.stop()
-    await sleepAsync(300.milliseconds)
-    let reclaimedBefore = spam[^1].reclaimCount
-
-    check (await nodes[^1].sendSurbReply(surb, ReplyPayload)).isErr
-    check ct.slotPool.nonCoverClaimed == 2
-    check spam[^1].reclaimCount == reclaimedBefore
-
-  asyncTest "failed reply claimed in an earlier epoch leaves the new epoch alone":
-    let (nodes, _) = setupCountingNodes(10)
-    let (surb, conn) = await nodes.requestSurb()
-    defer:
-      await conn.close()
-      await stopNodes(nodes)
-    let ct = nodes[^1].attachCover()
-
-    await nodes.firstHop(surb).switch.stop()
-
-    let reply = nodes[^1].sendSurbReply(surb, ReplyPayload)
-    check ct.slotPool.nonCoverClaimed == 1
-
-    ct.onEpochChange(2)
-    discard ct.slotPool.claimSlot()
-
-    check (await reply).isErr
-    check ct.slotPool.nonCoverClaimed == 1
+func ticksClaimed(ct: PoissonRateCoverTraffic): int =
+  ct.slotPool.originationShare - ct.slotPool.availableSlots(Tick)
 
 proc sendToExit(nodes: seq[MixProtocol]) {.async.} =
   ## With 5 nodes the path is two of nodes[1 .. 3] in random order, then the
@@ -170,10 +86,10 @@ suite "Slot refund - forward":
     await nodes[4].switch.stop()
     await nodes.sendToExit()
     checkUntilTimeoutCustom(5.seconds, 10.milliseconds):
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 1
 
     # The first hop's forward went out; the second hop's dial failed
-    check hops.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
+    check hops.sumIt(it.forwardsClaimed) == 1
 
   asyncTest "failure after a write attempt keeps the slot and the proof spent":
     let (nodes, spam) = setupCountingNodes(5)
@@ -204,56 +120,11 @@ suite "Slot refund - forward":
     # Proof generation shows both relays received the packet; then wait for
     # their owned forwarding tasks to finish before checking final accounting.
     checkUntilTimeoutCustom(5.seconds, 10.milliseconds):
-      spam[1 .. 3].mapIt(it.generateCount).foldl(a + b) == 2
+      spam.toOpenArray(1, 3).sumIt(it.generateCount) == 2
       nodes[1 .. 3].allIt(it.ongoingMixMessages.len == 0)
 
-    check hops.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 2
-    check spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
-
-suite "Slot refund - local send":
-  asyncTeardown:
-    checkTrackers()
-
-  asyncTest "failed first dial refunds the slot and reclaims the proof":
-    let (nodes, spam) = setupCountingNodes(10)
-    await startNodes(nodes)
-    defer:
-      await stopNodes(nodes)
-    let ct = nodes[0].attachCover()
-
-    # Every candidate first hop is down, whichever path gets selected
-    for node in nodes[1 ..^ 1]:
-      await node.switch.stop()
-
-    let res = await nodes[0].anonymizeLocalProtocolSend(
-      newAsyncQueue[seq[byte]](), @[1.byte], TestCodec, nodes[^1].toMixDestination(), 0
-    )
-
-    check res.isErr
-    check ct.slotPool.nonCoverClaimed == 0
-    # Proves the send got as far as a proof, so the slot was claimed and refunded
-    check spam[0].reclaimCount == 1
-
-  asyncTest "failed send claimed in an earlier epoch leaves the new epoch alone":
-    let (nodes, _) = setupCountingNodes(10)
-    await startNodes(nodes)
-    defer:
-      await stopNodes(nodes)
-    let ct = nodes[0].attachCover()
-
-    for node in nodes[1 ..^ 1]:
-      await node.switch.stop()
-
-    let send = nodes[0].anonymizeLocalProtocolSend(
-      newAsyncQueue[seq[byte]](), @[1.byte], TestCodec, nodes[^1].toMixDestination(), 0
-    )
-    check ct.slotPool.nonCoverClaimed == 1
-
-    ct.onEpochChange(2)
-    discard ct.slotPool.claimSlot()
-
-    check (await send).isErr
-    check ct.slotPool.nonCoverClaimed == 1
+    check hops.sumIt(it.forwardsClaimed) == 2
+    check spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
 type
   FakeSpamProtection = ref object of ReclaimCountingSpamProtection
@@ -266,7 +137,7 @@ type
     failing: bool
     failures: int
     wrongSize: bool
-    coverAtSend: bool
+    noToken: bool
 
   FailingStream = ref object of Connection
     ## A stream whose writes and reads fail, as on a closed stream.
@@ -285,16 +156,18 @@ method generateProofAsync(
     return err("no proof")
   inc self.generated
   let size = self.proofSize + ord(self.wrongSize)
-  return ok(ProofResult(proof: newSeq[byte](size), token: @[byte(self.generated)]))
+  let token =
+    if self.noToken:
+      newSeq[byte]()
+    else:
+      @[byte(self.generated)]
+  return ok(ProofResult(proof: newSeq[byte](size), token: token))
 
 method reclaimProofToken(
     self: FakeSpamProtection, token: seq[byte]
 ) {.gcsafe, raises: [].} =
   self.reclaimed.add(token)
   inc self.reclaimCount
-
-method precomputeCoverProofs(self: FakeSpamProtection): bool {.gcsafe, raises: [].} =
-  not self.coverAtSend
 
 method write(
     self: FailingStream, msg: sink seq[byte]
@@ -320,14 +193,15 @@ method dial(
 const LongWait = Delay(60_000)
 
 proc setupNodes(
-    numNodes: int, withSpam = true, withCover = false
+    numNodes: int, withSpam = true, coverAt = -1
 ): tuple[
   nodes: seq[MixProtocol],
   spam: seq[FakeSpamProtection],
   delays: seq[FixedDelayStrategy],
 ] =
   ## Like setupCountingNodes, but the test controls the proofs and the wait.
-  ## With `withCover`, the first node gets cover traffic through `MixProtocol.new`.
+  ## The node at `coverAt` gets an origination clock through `MixProtocol.new`,
+  ## whose ticks and epochs change only when the test says so.
   let nodeInfos = MixNodeInfo.generateRandomMany(numNodes, rng())
   var
     nodes = newSeq[MixProtocol]()
@@ -339,14 +213,8 @@ proc setupNodes(
       spam = FakeSpamProtection(proofSize: newReclaimCountingSpamProtection().proofSize)
       delay = FixedDelayStrategy()
       cover =
-        if withCover and i == 0:
-          Opt.some(
-            CoverTraffic(
-              ConstantRateCoverTraffic.new(
-                totalSlots = 4, useInternalEpochTimer = false
-              )
-            )
-          )
+        if i == coverAt:
+          Opt.some(CoverTraffic(newManualClock(totalSlots = 4 * PathLength, epoch = 1)))
         else:
           Opt.none(CoverTraffic)
       node = MixProtocol.new(
@@ -368,33 +236,45 @@ proc setupNodes(
     delays.add(delay)
   (nodes, providers, delays)
 
+proc clock(node: MixProtocol): PoissonRateCoverTraffic =
+  PoissonRateCoverTraffic(node.coverTraffic.get())
+
 proc peerId(node: MixProtocol): PeerId =
   node.switch.peerInfo.peerId
 
-proc sendToLast(nodes: seq[MixProtocol]): Future[Result[Opt[SurbSession], string]] =
-  ## A send from the first node to the last, over the three middle nodes in
-  ## random order.
-  nodes[0].anonymizeLocalProtocolSend(
-    newAsyncQueue[seq[byte]](), @[1.byte], TestCodec, nodes[^1].toMixDestination(), 0
-  )
+proc stopReplyHops(nodes: seq[MixProtocol]) {.async.} =
+  ## Stops every node a reply SURB may name as its first hop, so its first dial
+  ## fails.
+  for node in nodes[0 ..^ 2]:
+    await node.switch.stop()
 
 proc breakCachedStreams(nodes, hops: seq[MixProtocol]) {.async.} =
   ## Gives every node a cached stream to each of `hops` and then closes the
   ## connections, so the next write to any of these streams fails.
+  var readers: seq[Future[void]]
   for node in nodes:
     for hop in hops.filterIt(it != node):
-      let sent =
-        await node.sendCoverPacket(hop.peerId, hop.switch.peerInfo.addrs[0], @[1.byte])
-      check sent.isOk
+      let conn = await node.switch.dial(
+        hop.peerId, @[hop.switch.peerInfo.addrs[0]], @[MixProtocolID]
+      )
+      node.connPool[hop.peerId] = conn
+      readers.add(conn.readUntilEnd())
   for node in nodes:
     for hop in hops.filterIt(it != node):
       await node.switch.disconnect(hop.peerId)
+  await allFutures(readers)
 
 proc redirectHops(node: MixProtocol, hops: seq[MixProtocol], server: HoldingServer) =
   ## Makes `node` dial `server` in place of every one of `hops`.
   for hop in hops:
     node.switch.peerStore[AddressBook][hop.peerId] = @[server.address()]
     node.switch.peerStore[LastSeenOutboundBook][hop.peerId] = Opt.some(server.address())
+
+proc closedServer(): Future[HoldingServer] {.async.} =
+  ## A server that refuses every dial.
+  let server = HoldingServer.new()
+  await server.close()
+  return server
 
 proc failWrites(node: MixProtocol) =
   ## Makes every write of `node` to a hop fail. The node opens a new stream
@@ -417,46 +297,21 @@ suite "Slot refund - packet stages":
   asyncTeardown:
     checkTrackers()
 
-  asyncTest "send cancelled in wait refunds one slot and reclaims one proof":
+  asyncTest "send cancelled without cover traffic reclaims proof":
     let (nodes, spam, delays) = setupNodes(5)
     startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
     delays[0].delay = LongWait
-
-    let kept = nodes.sendToLast()
-    let cancelled = nodes.sendToLast()
-    checkUntilTimeout:
-      spam[0].generated == 2
-    check ct.slotPool.nonCoverClaimed == 2
-
-    await cancelled.cancelAndWait()
-    check:
-      ct.slotPool.nonCoverClaimed == 1
-      spam[0].reclaimed == @[@[2.byte]]
-    await kept.cancelAndWait()
-
-  asyncTest "send cancelled during proof generation keeps slot":
-    ## The provider may have used the message ID of a proof that it did not
-    ## finish, so the slot stays claimed.
-    let (nodes, spam, _) = setupNodes(5)
-    startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
-    spam[0].finish = newAsyncEvent()
 
     let send = nodes.sendToLast()
     checkUntilTimeout:
-      spam[0].started
-    check ct.slotPool.nonCoverClaimed == 1
+      spam[0].generated == 1
 
     await send.cancelAndWait()
-    check:
-      ct.slotPool.nonCoverClaimed == 1
-      spam[0].reclaimCount == 0
+    check spam[0].reclaimCount == 1
 
-  asyncTest "send cancelled as proof finishes refunds slot and reclaims proof":
+  asyncTest "send cancelled as proof finishes without cover traffic reclaims proof":
     let (nodes, spam, delays) = setupNodes(5)
     startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
     delays[0].delay = LongWait
     spam[0].finish = newAsyncEvent()
 
@@ -470,135 +325,89 @@ suite "Slot refund - packet stages":
     await send.cancelAndWait()
     check:
       spam[0].generated == 1
-      ct.slotPool.nonCoverClaimed == 0
       spam[0].reclaimCount == 1
 
-  asyncTest "send cancelled after failed proof refunds slot":
-    let (nodes, spam, delays) = setupNodes(5)
-    startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
-    delays[0].delay = LongWait
-    spam[0].failing = true
-
-    let send = nodes.sendToLast()
-    checkUntilTimeout:
-      spam[0].failures == 1
-    check ct.slotPool.nonCoverClaimed == 1
-
-    await send.cancelAndWait()
-    check:
-      ct.slotPool.nonCoverClaimed == 0
-      spam[0].reclaimCount == 0
-
-  asyncTest "send cancelled without spam protection refunds slot":
-    let (nodes, _, delays) = setupNodes(5, withSpam = false)
-    startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
-    delays[0].delay = LongWait
-
-    let send = nodes.sendToLast()
-    check ct.slotPool.nonCoverClaimed == 1
-
-    await send.cancelAndWait()
-    check ct.slotPool.nonCoverClaimed == 0
-
-  asyncTest "send cancelled without cover traffic reclaims proof":
-    let (nodes, spam, delays) = setupNodes(5)
-    startAndDeferStop(nodes)
-    delays[0].delay = LongWait
-
-    let send = nodes.sendToLast()
-    checkUntilTimeout:
-      spam[0].generated == 1
-
-    await send.cancelAndWait()
-    check spam[0].reclaimCount == 1
-
-  asyncTest "send cancelled after epoch change reclaims proof, refunds no slot":
-    let (nodes, spam, delays) = setupNodes(5)
-    startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
-    delays[0].delay = LongWait
-
-    let send = nodes.sendToLast()
-    checkUntilTimeout:
-      spam[0].generated == 1
-
-    ct.onEpochChange(2)
-    discard ct.slotPool.claimSlot()
-
-    await send.cancelAndWait()
-    check:
-      ct.slotPool.nonCoverClaimed == 1
-      spam[0].reclaimCount == 1
-
-  asyncTest "send with failed proof refunds slot":
+  asyncTest "send with failed proof without cover traffic fails":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
     spam[0].failing = true
 
-    let sent = await nodes.sendToLast()
     check:
-      sent.isErr
+      (await nodes.sendToLast().wait(2.seconds)).isErr
       spam[0].failures == 1
-      ct.slotPool.nonCoverClaimed == 0
       spam[0].reclaimCount == 0
 
-  asyncTest "send with wrong proof size refunds slot and reclaims proof":
+  asyncTest "send with wrong proof size without cover traffic reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
-    let ct = nodes[0].attachCover()
     spam[0].wrongSize = true
 
-    let sent = await nodes.sendToLast()
     check:
-      sent.isErr
-      ct.slotPool.nonCoverClaimed == 0
-      spam[0].reclaimCount == 1
+      (await nodes.sendToLast().wait(2.seconds)).isErr
+      spam[0].reclaimed == @[@[1.byte]]
 
-  asyncTest "send cancelled in dial refunds slot and reclaims proof":
+  asyncTest "send with failed first dial without cover traffic reclaims proof":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    nodes[0].redirectHops(nodes[1 .. 3], await closedServer())
+
+    check:
+      (await nodes.sendToLast().wait(2.seconds)).isErr
+      spam[0].reclaimed == @[@[1.byte]]
+
+  asyncTest "send cancelled in its first dial without cover traffic reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
     let server = HoldingServer.new()
     defer:
       await server.close()
     nodes[0].redirectHops(nodes[1 .. 3], server)
-    let ct = nodes[0].attachCover()
     let errorsBefore = errorCount("Entry", "SEND_FAILED")
 
     let send = nodes.sendToLast()
     checkUntilTimeout:
       server.connections.len == 1
-    check ct.slotPool.nonCoverClaimed == 1
-
     await send.cancelAndWait()
     check:
+      spam[0].reclaimed == @[@[1.byte]]
       errorCount("Entry", "SEND_FAILED") == errorsBefore
-      ct.slotPool.nonCoverClaimed == 0
-      spam[0].reclaimCount == 1
 
-  asyncTest "send with failed dial refunds one slot and reclaims one proof":
-    let (nodes, spam, delays) = setupNodes(5)
+  asyncTest "cover packet with failed first dial without cover traffic reclaims proof":
+    let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
-    # A closed server refuses the dial.
-    let server = HoldingServer.new()
-    nodes[0].redirectHops(nodes[1 .. 3], server)
-    await server.close()
-    let ct = nodes[0].attachCover()
-    delays[0].delay = LongWait
+    let refusing = (await closedServer()).address()
 
-    let kept = nodes.sendToLast()
-    delays[0].delay = NoDelay
     check:
-      (await nodes.sendToLast()).isErr
-      ct.slotPool.nonCoverClaimed == 1
-      spam[0].reclaimed == @[@[2.byte]]
-    await kept.cancelAndWait()
+      (
+        await nodes[0].sendCoverPacket(
+          nodes[1].peerId, refusing, newSeq[byte](PacketSize)
+        )
+      ).isErr
+      spam[0].reclaimed == @[@[1.byte]]
 
-  asyncTest "send cancelled in write keeps slot and proof":
+  asyncTest "reply with failed first dial without cover traffic reclaims proof":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    let surb = nodes.replySurb()
+    await nodes.stopReplyHops()
+
+    check:
+      (await nodes[4].sendSurbReply(surb, ReplyPayload).wait(2.seconds)).isErr
+      spam[4].reclaimed == @[@[1.byte]]
+
+  asyncTest "send with failed write without cover traffic keeps its proof spent":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    nodes[0].failWrites()
+
+    check:
+      (await nodes.sendToLast().wait(2.seconds)).isErr
+      spam[0].generated == 1
+      spam[0].reclaimCount == 0
+
+  asyncTest "send cancelled in its write without cover traffic keeps its proof spent":
     ## The first hop may have a packet whose write failed, so a cancel in the
-    ## redial that follows refunds nothing.
+    ## redial that follows returns nothing.
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
     let server = HoldingServer.new()
@@ -606,48 +415,60 @@ suite "Slot refund - packet stages":
       await server.close()
     await breakCachedStreams(@[nodes[0]], nodes[1 .. 3])
     nodes[0].redirectHops(nodes[1 .. 3], server)
-    let ct = nodes[0].attachCover()
 
     let send = nodes.sendToLast()
     checkUntilTimeout:
       server.connections.len == 1
-    check ct.slotPool.nonCoverClaimed == 1
-
     await send.cancelAndWait()
     check:
-      ct.slotPool.nonCoverClaimed == 1
+      spam[0].generated == 1
       spam[0].reclaimCount == 0
 
-  asyncTest "send with failed write keeps slot and proof":
-    let (nodes, spam, _) = setupNodes(5)
+  asyncTest "forward with failed dial without spam protection returns its slot":
+    let (nodes, _, _) = setupNodes(5, withSpam = false)
     startAndDeferStop(nodes)
-    nodes[0].failWrites()
-    let ct = nodes[0].attachCover()
+    await nodes.redirectForwards(await closedServer())
+    let covers = nodes[1 .. 3].mapIt(it.attachCover())
+    let dialFailuresBefore = errorCount("Intermediate", "DIAL_FAILED")
 
-    check:
-      (await nodes.sendToLast()).isErr
-      ct.slotPool.nonCoverClaimed == 1
-      spam[0].reclaimCount == 0
-
-  asyncTest "reply cancelled in wait refunds slot and reclaims proof":
-    let (nodes, spam, delays) = setupNodes(5)
-    startAndDeferStop(nodes)
-    let exitPeerId = nodes[^1].switch.peerInfo.peerId
-    let surb = nodes[0]
-      .buildSurb(rng().generate(SURBIdentifier), exitPeerId, exitPeerId)
-      .expect("SURB").surb
-    let ct = nodes[^1].attachCover()
-    delays[^1].delay = LongWait
-
-    let reply = nodes[^1].sendSurbReply(surb, ReplyPayload)
+    check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
-      spam[^1].generated == 1
-    check ct.slotPool.nonCoverClaimed == 1
+      errorCount("Intermediate", "DIAL_FAILED") == dialFailuresBefore + 1
+    check covers.sumIt(it.forwardsClaimed) == 0
 
-    await reply.cancelAndWait()
-    check:
-      ct.slotPool.nonCoverClaimed == 0
-      spam[^1].reclaimCount == 1
+  asyncTest "forward to an invalid next hop returns its slot":
+    let (nodes, _, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    let ct = nodes[1].attachCover()
+    let errorsBefore = errorCount("Intermediate", "INVALID_DEST")
+
+    # The second hop's address bytes decode to no peer.
+    let hopInfos = nodes[1 .. 3].mapIt(it.localMixPubInfo().expect("mix info"))
+    let packet = wrapInSphinxPacket(
+        newSeq[byte](MessageSize),
+        hopInfos.mapIt(it.mixPubKey),
+        @[NoDelay, NoDelay, NoDelay],
+        @[
+          Hop.init(
+            multiAddrToBytes(hopInfos[0].peerId, hopInfos[0].multiAddr).expect("addr")
+          ),
+          Hop.init(newSeqWith(AddrSize, 0xFF'u8)),
+          Hop.init(
+            multiAddrToBytes(hopInfos[2].peerId, hopInfos[2].multiAddr).expect("addr")
+          ),
+        ],
+        Hop(),
+        rng(),
+      )
+      .expect("packet")
+    check (
+      await nodes[0].sendCoverPacket(
+        hopInfos[0].peerId, hopInfos[0].multiAddr, packet.serialize()
+      )
+    ).isOk
+    checkUntilTimeout:
+      errorCount("Intermediate", "INVALID_DEST") == errorsBefore + 1
+    check ct.forwardsClaimed == 0
 
   asyncTest "forward stopped in wait refunds slot and reclaims proof":
     let (nodes, spam, delays) = setupNodes(5)
@@ -658,29 +479,16 @@ suite "Slot refund - packet stages":
 
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
-      spam[1 .. 3].mapIt(it.generated).foldl(a + b) == 1
-    check covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
+      spam.toOpenArray(1, 3).sumIt(it.generated) == 1
+    check covers.sumIt(it.forwardsClaimed) == 1
 
     for hop in nodes[1 .. 3]:
       await hop.stop()
     check:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 1
+      covers.sumIt(it.forwardsClaimed) == 0
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 1
 
-  asyncTest "cover packet without spam protection cancelled in wait returns slot":
-    let (nodes, _, delays) = setupNodes(5, withSpam = false, withCover = true)
-    let ct = ConstantRateCoverTraffic(nodes[0].coverTraffic.get())
-    ct.onEpochChange(1)
-    delays[0].delay = LongWait
-
-    let emission = ct.emitCoverPacket()
-    checkUntilTimeout:
-      ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
-    check ct.slotPool.coverClaimed == 0
-
-  asyncTest "forward stopped in wait after failed proof refunds slot":
+  asyncTest "forward stopped in wait after failed proof keeps slot":
     let (nodes, spam, delays) = setupNodes(5)
     startAndDeferStop(nodes)
     let covers = nodes[1 .. 3].mapIt(it.attachCover())
@@ -691,16 +499,16 @@ suite "Slot refund - packet stages":
 
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
-      spam[1 .. 3].mapIt(it.failures).foldl(a + b) == 1
-    check covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
+      spam.toOpenArray(1, 3).sumIt(it.failures) == 1
+    check covers.sumIt(it.forwardsClaimed) == 1
 
     for hop in nodes[1 .. 3]:
       await hop.stop()
     check:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
-  asyncTest "forward with wrong proof size refunds slot and reclaims proof":
+  asyncTest "forward with wrong proof size keeps slot and reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
     let covers = nodes[1 .. 3].mapIt(it.attachCover())
@@ -709,26 +517,10 @@ suite "Slot refund - packet stages":
 
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 1
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
-    check spam[1 .. 3].mapIt(it.generated).foldl(a + b) == 1
-
-  asyncTest "cover packet proved at send cancelled in wait returns slot and reclaims token":
-    let (nodes, spam, delays) = setupNodes(5, withCover = true)
-    let ct = ConstantRateCoverTraffic(nodes[0].coverTraffic.get())
-    ct.onEpochChange(1)
-    spam[0].coverAtSend = true
-    delays[0].delay = LongWait
-
-    let emission = ct.emitCoverPacket()
-    checkUntilTimeout:
-      spam[0].generated == 1
-    check ct.slotPool.coverClaimed == 1
-
-    await emission.cancelAndWait()
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 1
     check:
-      spam[0].reclaimed == @[@[1.byte]]
-      ct.slotPool.coverClaimed == 0
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.generated) == 1
 
   asyncTest "forward stopped during proof generation keeps slot":
     let (nodes, spam, delays) = setupNodes(5)
@@ -741,15 +533,15 @@ suite "Slot refund - packet stages":
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
       spam[1 .. 3].anyIt(it.started)
-    check covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
+    check covers.sumIt(it.forwardsClaimed) == 1
 
     for hop in nodes[1 .. 3]:
       await hop.stop()
     check:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
-  asyncTest "forward with failed proof refunds slot":
+  asyncTest "forward with failed proof keeps slot":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
     let covers = nodes[1 .. 3].mapIt(it.attachCover())
@@ -758,24 +550,21 @@ suite "Slot refund - packet stages":
 
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
-      spam[1 .. 3].mapIt(it.failures).foldl(a + b) == 1
-    checkUntilTimeout:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
-    check spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
+      spam.toOpenArray(1, 3).sumIt(it.failures) == 1
+    check:
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
   asyncTest "forward with failed dial refunds slot and reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
-    # A closed server refuses the dial.
-    let server = HoldingServer.new()
-    await nodes.redirectForwards(server)
-    await server.close()
+    await nodes.redirectForwards(await closedServer())
     let covers = nodes[1 .. 3].mapIt(it.attachCover())
 
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 1
-    check covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 1
+    check covers.sumIt(it.forwardsClaimed) == 0
 
   asyncTest "forward stopped in dial refunds slot and reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
@@ -793,8 +582,87 @@ suite "Slot refund - packet stages":
     for hop in nodes[1 .. 3]:
       await hop.stop()
     check:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 1
+      covers.sumIt(it.forwardsClaimed) == 0
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 1
+
+  asyncTest "forward past the forwarding share is dropped and counted":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    let covers = nodes[1 .. 3].mapIt(it.attachCover())
+    for ct in covers:
+      while ct.slotPool.claimSlot(Forward).isSome:
+        discard
+    let exhaustedBefore = errorCount("Intermediate", "SLOT_EXHAUSTED")
+    let rejectedBefore = forwardClaimsRejected()
+
+    check (await nodes.sendToLast()).isOk
+    checkUntilTimeout:
+      errorCount("Intermediate", "SLOT_EXHAUSTED") == exhaustedBefore + 1
+    check:
+      forwardClaimsRejected() == rejectedBefore + 1
+      spam.toOpenArray(1, 3).sumIt(it.generated) == 0
+
+  asyncTest "forward with failed dial and no proof token keeps slot":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    await nodes.redirectForwards(await closedServer())
+    let covers = nodes[1 .. 3].mapIt(it.attachCover())
+    for provider in spam[1 .. 3]:
+      provider.noToken = true
+
+    check (await nodes.sendToLast()).isOk
+    checkUntilTimeout:
+      spam.toOpenArray(1, 3).sumIt(it.generated) == 1
+      nodes[1 .. 3].allIt(it.ongoingMixMessages.len == 0)
+    check:
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
+
+  asyncTest "forward claimed in an earlier epoch refunds neither its slot nor its proof":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    let server = HoldingServer.new()
+    defer:
+      await server.close()
+    await nodes.redirectForwards(server)
+    let covers = nodes[1 .. 3].mapIt(it.attachCover())
+
+    check (await nodes.sendToLast()).isOk
+    checkUntilTimeout:
+      server.connections.len == 1
+
+    # The slot count tests `SlotPool.returnSlot`, which ignores a claim from an
+    # earlier epoch on its own, so only `reclaimCount == 0` tests the epoch
+    # check in the refund.
+    for ct in covers:
+      ct.onEpochChange(2)
+      check ct.slotPool.claimSlot(Forward).isSome
+    for hop in nodes[1 .. 3]:
+      await hop.stop()
+    check:
+      covers.sumIt(it.forwardsClaimed) == 3
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
+
+  asyncTest "forward whose dial fails after its epoch ended refunds neither its slot nor its proof":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    await nodes.redirectForwards(await closedServer())
+    let covers = nodes[1 .. 3].mapIt(it.attachCover())
+    let finish = newAsyncEvent()
+    for sp in spam[1 .. 3]:
+      sp.finish = finish
+
+    check (await nodes.sendToLast()).isOk
+    checkUntilTimeout:
+      spam[1 .. 3].anyIt(it.started)
+    # The epoch ends while the proof is held.
+    for ct in covers:
+      ct.onEpochChange(2)
+    finish.fire()
+    checkUntilTimeout:
+      spam.toOpenArray(1, 3).sumIt(it.generated) == 1
+      nodes[1 .. 3].allIt(it.ongoingMixMessages.len == 0)
+    check spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
   asyncTest "forward stopped in write keeps slot and proof":
     let (nodes, spam, _) = setupNodes(5)
@@ -813,8 +681,8 @@ suite "Slot refund - packet stages":
     for hop in nodes[1 .. 3]:
       await hop.stop()
     check:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
   asyncTest "forward with failed write keeps slot and proof":
     let (nodes, spam, _) = setupNodes(5)
@@ -829,8 +697,8 @@ suite "Slot refund - packet stages":
     checkUntilTimeout:
       errorCount("Intermediate", "DIAL_FAILED") == errorsBefore + 1
     check:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
-      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
+      covers.sumIt(it.forwardsClaimed) == 1
+      spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
 
   asyncTest "successful forward keeps slot and proof":
     let (nodes, spam, _) = setupNodes(5)
@@ -840,8 +708,284 @@ suite "Slot refund - packet stages":
     check (await nodes.sendToLast()).isOk
     # The first two hops forward the packet, and the third hop is the exit.
     checkUntilTimeout:
-      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 2
-    check spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
+      covers.sumIt(it.forwardsClaimed) == 2
+    check spam.toOpenArray(1, 3).sumIt(it.reclaimCount) == 0
+
+  for scenario in [false, true]:
+    let hasCover = scenario
+    asyncTest "forwards are counted only without cover traffic, cover=" & $hasCover:
+      let (nodes, _, _) = setupNodes(5)
+      startAndDeferStop(nodes)
+      if hasCover:
+        for hop in nodes[1 .. 3]:
+          discard hop.attachCover()
+      let received = newAsyncEvent()
+      nodes[^1]
+        .registerMixDeliveryHandler(
+          TestCodec,
+          proc(delivery: MixDelivery) {.async: (raises: [CancelledError]).} =
+            received.fire(),
+        )
+        .expect("register")
+      let receivedBefore = receivedCount("Intermediate")
+      let forwardedBefore = forwardedCount("Intermediate")
+
+      # The packet reaches the exit once both intermediate nodes forwarded it.
+      check (
+        await nodes[0].send(
+          MixDestination.exitNode(nodes[^1].peerId), TestCodec, @[1.byte]
+        )
+      ).isOk
+      await received.wait().wait(2.seconds)
+      checkUntilTimeout:
+        nodes[1 .. 3].allIt(it.ongoingMixMessages.len == 0)
+      let counted = if hasCover: 0.0 else: 2.0
+      check:
+        receivedCount("Intermediate") == receivedBefore + counted
+        forwardedCount("Intermediate") == forwardedBefore + counted
+
+suite "Slot refund - tick":
+  asyncTeardown:
+    checkTrackers()
+
+  asyncTest "send cancelled while queued spends no slot and no proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    let ct = nodes[0].clock()
+
+    # One SURB, so the send holds reply credentials while it waits.
+    let send = nodes[0].anonymizeLocalProtocolSend(
+      newAsyncQueue[seq[byte]](), @[1.byte], TestCodec, nodes[^1].toMixDestination(), 1
+    )
+    checkUntilTimeout:
+      ct.queue.len == 1
+    check nodes[0].surbCredsLen == 1
+
+    await send.cancelAndWait()
+    check:
+      ct.queue.len == 0
+      ct.ticksClaimed == 0
+      spam[0].generated == 0
+      nodes[0].surbCredsLen == 0
+
+  asyncTest "tick with failed proof keeps its slot and fails the send":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    let ct = nodes[0].clock()
+    spam[0].failing = true
+    # Proof failures match the silent ticks, so they stay exported (Mix Cover
+    # Traffic spec §9.2).
+    let proofFailuresBefore = errorCount("Origination", "SPAM_PROOF_GEN_FAILED")
+
+    let send = nodes.sendToLast()
+    checkUntilTimeout:
+      ct.queue.len == 1
+    await ct.serveTick()
+    check:
+      (await send.wait(2.seconds)).isErr
+      spam[0].failures == 1
+      ct.ticksClaimed == 1
+      ct.queue.len == 0
+      spam[0].reclaimCount == 0
+      errorCount("Origination", "SPAM_PROOF_GEN_FAILED") == proofFailuresBefore + 1
+
+  asyncTest "tick with wrong proof size keeps its slot and reclaims the proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    let ct = nodes[0].clock()
+    spam[0].wrongSize = true
+
+    let send = nodes.sendToLast()
+    checkUntilTimeout:
+      ct.queue.len == 1
+    await ct.serveTick()
+    check:
+      (await send.wait(2.seconds)).isErr
+      ct.ticksClaimed == 1
+      ct.queue.len == 0
+      spam[0].reclaimed == @[@[1.byte]]
+
+  asyncTest "tick cancelled during proof generation keeps its slot":
+    ## The provider may have used the message index of a proof that it did not
+    ## finish, so the slot stays spent.
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    let ct = nodes[0].clock()
+    spam[0].finish = newAsyncEvent()
+
+    # One SURB, so the send holds reply credentials while its tick proves it.
+    let send = nodes[0].anonymizeLocalProtocolSend(
+      newAsyncQueue[seq[byte]](), @[1.byte], TestCodec, nodes[^1].toMixDestination(), 1
+    )
+    checkUntilTimeout:
+      ct.queue.len == 1
+    let tick = ct.serveTick()
+    checkUntilTimeout:
+      spam[0].started
+    check nodes[0].surbCredsLen == 1
+
+    await tick.cancelAndWait()
+    check:
+      (await send.wait(2.seconds)).isErr
+      ct.ticksClaimed == 1
+      spam[0].reclaimCount == 0
+      nodes[0].surbCredsLen == 0
+
+  asyncTest "tick write stopped in dial keeps its slot and its proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    let server = HoldingServer.new()
+    defer:
+      await server.close()
+    nodes[0].redirectHops(nodes[1 .. 3], server)
+    let ct = nodes[0].clock()
+
+    let send = nodes.sendToLast()
+    checkUntilTimeout:
+      ct.queue.len == 1
+    await ct.serveTick()
+    checkUntilTimeout:
+      server.connections.len == 1
+    check ct.ticksClaimed == 1
+
+    await ct.stop()
+    check:
+      (await send.wait(2.seconds)).isErr
+      ct.ticksClaimed == 1
+      spam[0].reclaimCount == 0
+
+  asyncTest "tick with failed dial keeps its slot and its proof and backs off the hop":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    nodes[0].redirectHops(nodes[1 .. 3], await closedServer())
+    let ct = nodes[0].clock()
+
+    let send = nodes.sendToLast()
+    checkUntilTimeout:
+      ct.queue.len == 1
+    await ct.serveTick()
+    check:
+      (await send.wait(2.seconds)).isErr
+      ct.ticksClaimed == 1
+      spam[0].reclaimCount == 0
+      nodes[0].backedOffUntil.len == 1
+
+  asyncTest "tick with failed write keeps its slot and its proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 0)
+    startAndDeferStop(nodes)
+    nodes[0].failWrites()
+    let ct = nodes[0].clock()
+    let errorsBefore = errorCount("Origination", "SEND_FAILED")
+
+    let send = nodes.sendToLast()
+    checkUntilTimeout:
+      ct.queue.len == 1
+    await ct.serveTick()
+    check:
+      (await send.wait(2.seconds)).isErr
+      ct.ticksClaimed == 1
+      spam[0].reclaimCount == 0
+      errorCount("Origination", "SEND_FAILED") == errorsBefore
+
+suite "Slot refund - reply":
+  asyncTeardown:
+    checkTrackers()
+
+  asyncTest "sent reply keeps slot and proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+
+    check:
+      (await nodes[4].sendSurbReply(nodes.replySurb(), ReplyPayload).wait(2.seconds)).isOk
+      nodes[4].clock().forwardsClaimed == 1
+      nodes[4].clock().ticksClaimed == 0
+      spam[4].reclaimCount == 0
+
+  asyncTest "reply with failed proof keeps slot and changes no metric":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+    let surb = nodes.replySurb()
+    spam[4].failing = true
+
+    let metricsBefore = mixMetrics()
+    check:
+      (await nodes[4].sendSurbReply(surb, ReplyPayload).wait(2.seconds)).isErr
+      spam[4].failures == 1
+      nodes[4].clock().forwardsClaimed == 1
+      mixMetrics() == metricsBefore
+
+  asyncTest "reply with failed first dial refunds slot and proof and changes no metric":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+    let surb = nodes.replySurb()
+    await nodes.stopReplyHops()
+
+    let metricsBefore = mixMetrics()
+    check:
+      (await nodes[4].sendSurbReply(surb, ReplyPayload).wait(2.seconds)).isErr
+      nodes[4].clock().forwardsClaimed == 0
+      spam[4].reclaimed == @[@[1.byte]]
+      mixMetrics() == metricsBefore
+
+  asyncTest "reply with failed first dial and no proof token keeps slot":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+    let surb = nodes.replySurb()
+    await nodes.stopReplyHops()
+    spam[4].noToken = true
+
+    check:
+      (await nodes[4].sendSurbReply(surb, ReplyPayload).wait(2.seconds)).isErr
+      nodes[4].clock().forwardsClaimed == 1
+      spam[4].reclaimCount == 0
+
+  asyncTest "reply whose first dial fails after its epoch ended refunds neither its slot nor its proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+    let surb = nodes.replySurb()
+    await nodes.stopReplyHops()
+    spam[4].finish = newAsyncEvent()
+
+    let reply = nodes[4].sendSurbReply(surb, ReplyPayload)
+    checkUntilTimeout:
+      spam[4].started
+    # The epoch ends while the proof is held.
+    nodes[4].clock().onEpochChange(2)
+    spam[4].finish.fire()
+    check:
+      (await reply.wait(2.seconds)).isErr
+      spam[4].generated == 1
+      spam[4].reclaimCount == 0
+
+  asyncTest "reply cancelled in its first dial refunds slot and proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+    let server = HoldingServer.new()
+    defer:
+      await server.close()
+    # The SURB names the address its creator knows for the first hop.
+    nodes[0].redirectHops(nodes[1 .. 3], server)
+    let surb = nodes.replySurb()
+
+    let reply = nodes[4].sendSurbReply(surb, ReplyPayload)
+    checkUntilTimeout:
+      server.connections.len == 1
+    await reply.cancelAndWait()
+    check:
+      nodes[4].clock().forwardsClaimed == 0
+      spam[4].reclaimed == @[@[1.byte]]
+
+  asyncTest "reply with failed write keeps slot and proof":
+    let (nodes, spam, _) = setupNodes(5, coverAt = 4)
+    startAndDeferStop(nodes)
+    let surb = nodes.replySurb()
+    nodes[4].failWrites()
+
+    check:
+      (await nodes[4].sendSurbReply(surb, ReplyPayload).wait(2.seconds)).isErr
+      nodes[4].clock().forwardsClaimed == 1
+      spam[4].generated == 1
+      spam[4].reclaimCount == 0
 
 suite "Slot refund - message API lifecycle":
   asyncTeardown:
@@ -849,16 +993,14 @@ suite "Slot refund - message API lifecycle":
 
   for scenario in [false, true]:
     let stopProtocol = scenario
-    asyncTest "service send ends and refunds unwritten proof, stop=" & $stopProtocol:
-      let (nodes, spam, delays) = setupNodes(5)
+    asyncTest "service send ends while queued and spends nothing, stop=" & $stopProtocol:
+      let (nodes, spam, _) = setupNodes(5, coverAt = 0)
       startAndDeferStop(nodes)
-      let ct = nodes[0].attachCover()
-      delays[0].delay = LongWait
+      let ct = nodes[0].clock()
       let sending =
         nodes[0].send(MixDestination.exitNode(nodes[^1].peerId), TestCodec, @[1.byte])
       checkUntilTimeout:
-        spam[0].generated == 1
-      check ct.slotPool.nonCoverClaimed == 1
+        ct.queue.len == 1
       if stopProtocol:
         await nodes[0].stop()
         check (await sending.wait(2.seconds)).error == "send: mix protocol has stopped"
@@ -866,33 +1008,64 @@ suite "Slot refund - message API lifecycle":
         await sending.cancelAndWait()
         check sending.cancelled
       check:
-        ct.slotPool.nonCoverClaimed == 0
-        spam[0].reclaimed == @[@[1.byte]]
+        ct.queue.len == 0
+        ct.ticksClaimed == 0
+        spam[0].generated == 0
         nodes[0].surbCredsLen == 0
         nodes[0].ongoingLocalSends.len == 0
 
   for scenario in [false, true]:
     let stopProtocol = scenario
-    asyncTest "caller-owned SURB send ends and refunds unwritten proof, stop=" &
+    asyncTest "caller-owned SURB send ends in its hold and refunds slot and proof, stop=" &
       $stopProtocol:
-      let (nodes, spam, delays) = setupNodes(5)
+      let (nodes, spam, delays) = setupNodes(5, coverAt = 0)
       startAndDeferStop(nodes)
-      let ct = nodes[0].attachCover()
       delays[0].delay = LongWait
+      let ct = nodes[0].clock()
       var created = nodes[^1]
         .createSurb(MixDestination.exitNode(nodes[0].peerId))
         .expectMove("SURB")
       let sending = nodes[0].sendWithSurb(move(created.surb), @[1.byte])
       checkUntilTimeout:
         spam[0].generated == 1
-      check ct.slotPool.nonCoverClaimed == 1
+      check ct.forwardsClaimed == 1
       if stopProtocol:
         await nodes[0].stop()
-        check (await sending.wait(2.seconds)).isErr
+        check (await sending.wait(2.seconds)).error ==
+          "sendWithSurb: mix protocol has stopped"
       else:
         await sending.cancelAndWait()
         check sending.cancelled
       check:
-        ct.slotPool.nonCoverClaimed == 0
+        ct.forwardsClaimed == 0
         spam[0].reclaimed == @[@[1.byte]]
         nodes[0].ongoingLocalSends.len == 0
+
+  asyncTest "service send without cover traffic stopped in its hold reclaims its proof":
+    let (nodes, spam, delays) = setupNodes(5)
+    startAndDeferStop(nodes)
+    delays[0].delay = LongWait
+    let sending =
+      nodes[0].send(MixDestination.exitNode(nodes[^1].peerId), TestCodec, @[1.byte])
+    checkUntilTimeout:
+      spam[0].generated == 1
+    await nodes[0].stop()
+    check:
+      (await sending.wait(2.seconds)).error == "send: mix protocol has stopped"
+      spam[0].reclaimed == @[@[1.byte]]
+      nodes[0].ongoingLocalSends.len == 0
+
+  asyncTest "caller-owned SURB send without cover traffic stopped in its hold reclaims its proof":
+    let (nodes, spam, delays) = setupNodes(5)
+    startAndDeferStop(nodes)
+    delays[0].delay = LongWait
+    var created =
+      nodes[^1].createSurb(MixDestination.exitNode(nodes[0].peerId)).expectMove("SURB")
+    let sending = nodes[0].sendWithSurb(move(created.surb), @[1.byte])
+    checkUntilTimeout:
+      spam[0].generated == 1
+    await nodes[0].stop()
+    check:
+      (await sending.wait(2.seconds)).error == "sendWithSurb: mix protocol has stopped"
+      spam[0].reclaimed == @[@[1.byte]]
+      nodes[0].ongoingLocalSends.len == 0

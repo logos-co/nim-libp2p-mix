@@ -15,9 +15,9 @@ const DefaultSurbs = uint8(1)
 const DefaultReplyTimeout = chronos.seconds(30)
   ## How long `readOnce` waits for a mix reply before giving up.
   ##
-  ## Roughly 75x the expected round trip (two delayed hops each way at the
-  ## default 100ms mean) and comfortably above the worst case implied by the
-  ## exponential delay tail, so it will not fire on a merely slow reply.
+  ## Covers the hop delays each way and, with cover traffic, a request's wait of at
+  ## most `queueLimit` ticks: about 10 s with the default 10 s epoch (Mix Cover
+  ## Traffic spec §5.2). Set `replyTimeout` higher for a longer epoch.
 
 type MixDialer* = proc(
   msg: sink seq[byte], codec: string, destination: MixDestination
@@ -43,6 +43,8 @@ type MixEntryConnection* = ref object of Connection
   sent: bool
   pendingWrite: Future[void].Raising([CancelledError, LPStreamError])
   replySession: Opt[SurbSession]
+  countsHidden: bool
+    ## Hides the reply timeout count, as `MixProtocol.countsHidden` describes
 
 func shortLog*(conn: MixEntryConnection): string {.raises: [].} =
   "MixEntryConnection"
@@ -85,9 +87,10 @@ method readOnce*(
       # libp2p treats a timeout as end-of-stream rather than a distinct error
       # (its idle handler simply closes the connection), so surface plain EOF
       # and let protocols handle it exactly as they would a peer going away.
-      # The metric is what carries the diagnostic signal.
-      trace "No mix reply within timeout", s, timeout = s.replyTimeout
-      mix_reply_timeouts.inc()
+      # Without cover traffic, the metric carries the diagnostic signal.
+      if not s.countsHidden:
+        trace "No mix reply within timeout", s, timeout = s.replyTimeout
+        mix_reply_timeouts.inc()
       s.isEof = true
       # Not deferred to close: the guarantee should not depend on the caller
       # remembering to close.
@@ -183,6 +186,7 @@ proc new*(
   instance.destination = destination
   instance.codec = codec
   instance.replyTimeout = params.replyTimeout.get(DefaultReplyTimeout)
+  instance.countsHidden = srcMix.countsHidden()
 
   if expectReply:
     instance.incoming = newAsyncQueue[seq[byte]]()
@@ -226,7 +230,7 @@ proc toConnection*(
   if not srcMix.hasDestReadBehavior(codec):
     if params.expectReply.get(false):
       return err("no destination read behavior for codec")
-    else:
+    elif not srcMix.countsHidden():
       warn "no destination read behavior for codec", codec
 
   ok(MixEntryConnection.new(srcMix, destination, codec, params))

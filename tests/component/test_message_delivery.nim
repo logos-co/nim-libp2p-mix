@@ -3,15 +3,19 @@
 
 {.used.}
 
+import std/importutils
 import algorithm, chronos, results, stew/byteutils, sequtils, tables
 import libp2p/[protocols/ping, protocols/protocol, peerid, switch, builders, varint]
 import libp2p_mix
-import libp2p_mix/[exit_connection, mix_protocol, serialization]
+import libp2p_mix/[exit_connection, mix_protocol, serialization, sphinx]
 import libp2p_mix/cover_traffic
 import libp2p_mix/delay_strategy
 
 import ../tools/[lifecycle, unittest, crypto]
 import ../utils
+
+privateAccess(PoissonRateCoverTraffic)
+privateAccess(SlotPool)
 
 suite "Mix Protocol - Message Delivery":
   asyncTeardown:
@@ -152,8 +156,14 @@ suite "Mix Protocol - Message Delivery":
 
   asyncTest "deferred SURB reply, exit == destination":
     const codec = "/mix/test/deferred-surb/1.0.0"
+    # The exit's clock does not tick and has no tick slot left, and the reply
+    # is sent all the same, on a forwarding slot.
+    let ct = newManualClock(totalSlots = PathLength, epoch = 1)
     let nodes = await setupMixNodes(
-      10, destReadBehavior = Opt.some((codec: codec, callback: readLp(1024)))
+      10,
+      destReadBehavior = Opt.some((codec: codec, callback: readLp(1024))),
+      cover = Opt.some(CoverTraffic(ct)),
+      coverAt = 9,
     )
     let destNode = nodes[^1]
     let claimedSurbs = newAsyncQueue[SURB]()
@@ -193,18 +203,12 @@ suite "Mix Protocol - Message Delivery":
     reply[0 ..< prefix.len] = prefix.toOpenArray()
     reply[prefix.len ..< reply.len] = payload
 
-    let ct = ConstantRateCoverTraffic.new(totalSlots = 1, useInternalEpochTimer = false)
-    ct.onEpochChange(1)
-    destNode.coverTraffic = Opt.some(CoverTraffic(ct))
-    discard ct.slotPool.claimSlot()
+    check ct.slotPool.claimSlot(Tick).isSome
 
-    let blocked = await destNode.sendSurbReply(surb, reply)
-    check blocked.isErr
-    check blocked.error == "No slots available in current epoch"
-
-    ct.onEpochChange(2)
-    check (await destNode.sendSurbReply(surb, reply)).isOk
-    check ct.slotPool.nonCoverClaimed == 1
+    check (await destNode.sendSurbReply(surb, reply).wait(2.seconds)).isOk
+    check:
+      ct.queue.len == 0
+      ct.slotPool.availableSlots(Forward) == ct.slotPool.forwardingShare - 1
     check (await conn.readLp(1024)) == payload
 
   asyncTest "length-prefixed protocol - verify readLp fix":
