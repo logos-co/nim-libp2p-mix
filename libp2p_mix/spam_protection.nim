@@ -16,9 +16,8 @@ type
   ProofResult* = object ## Result of spam protection proof generation.
     proof*: seq[byte] ## Serialized proof bytes
     token*: seq[byte]
-      ## Opaque token for proof slot tracking.
-      ## Only meaningful to the concrete implementation.
-      ## Mix can give it back with `reclaimProofToken`.
+      ## Opaque token that Mix can give back with `reclaimProofToken`. Empty if
+      ## the message ID can't be reused: the packet's slot then stays claimed.
 
   MixMembershipState* {.pure.} = enum
     ## Whether this node can generate proofs, and so act as a mix node.

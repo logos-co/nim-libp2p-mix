@@ -301,10 +301,11 @@ Without rotation these fields are absent. Call `wipe` when retiring a credential
 Both service-send overloads and `sendWithSurb` participate in protocol shutdown.
 Stopping the protocol ends pending sends with an error; caller cancellation
 propagates. Slots and completed proofs are refunded only when no write was
-attempted. An interrupted proof can retain its slot because its provider may
-already have spent the message ID. Delivery and raw-reply callbacks must handle
-recoverable errors internally; their effect types allow only cancellation to
-escape. Exit-is-destination dispatch is available without a compile-time flag.
+attempted. If a completed proof has an empty token, its slot stays claimed. An
+interrupted proof can retain its slot because its provider may already have
+spent the message ID. Delivery and raw-reply callbacks must handle recoverable
+errors internally; their effect types allow only cancellation to escape.
+Exit-is-destination dispatch is available without a compile-time flag.
 
 ## Building & running
 

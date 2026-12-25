@@ -554,15 +554,26 @@ proc processWithKey(
       Opt.some(key.sharedSecret),
     )
 
+proc returnSlot(mixProto: MixProtocol, claimEpoch: uint64) {.raises: [].} =
+  ## Return a claimed slot. Does nothing without cover traffic.
+  let ct = mixProto.coverTraffic.valueOr:
+    return
+  ct.slotPool.unclaimSlot(claimEpoch)
+
 proc refundUnwritten(
-    mixProto: MixProtocol, claimEpoch: uint64, proofToken: seq[byte] = @[]
-) =
-  ## Refund the slot of a packet that this node did not write, and reclaim its
-  ## proof token if it has one. `unclaimSlot` requires the two together.
-  if proofToken.len > 0 and mixProto.spamProtection.isSome:
-    mixProto.spamProtection.get().reclaimProofToken(proofToken)
-  if mixProto.coverTraffic.isSome:
-    mixProto.coverTraffic.get().slotPool.unclaimSlot(claimEpoch)
+    mixProto: MixProtocol, claimEpoch: uint64, proofToken: seq[byte]
+) {.raises: [].} =
+  ## Refund a proved packet that this node did not write. An empty token keeps
+  ## the slot claimed (see `ProofResult.token`).
+  # Not for use after a write attempt: the next hop may hold the proof, and
+  # reusing its message ID in this epoch would be an RLN double-signal.
+  let spamProtection = mixProto.spamProtection.valueOr:
+    mixProto.returnSlot(claimEpoch)
+    return
+  if proofToken.len == 0:
+    return
+  spamProtection.reclaimProofToken(proofToken)
+  mixProto.returnSlot(claimEpoch)
 
 proc refundCancelledHold(
     mixProto: MixProtocol,
@@ -575,11 +586,10 @@ proc refundCancelledHold(
   ## slot stays claimed, because the provider may have used the message ID.
   await proofGen.cancelAndWait()
   if proofGen.completed():
-    let proved = proofGen.value()
-    if proved.isOk:
-      mixProto.refundUnwritten(claimEpoch, proved.get().proofToken)
-    else:
-      mixProto.refundUnwritten(claimEpoch)
+    let proved = proofGen.value().valueOr:
+      mixProto.returnSlot(claimEpoch)
+      return
+    mixProto.refundUnwritten(claimEpoch, proved.proofToken)
 
 type
   ReplyRecoveryErrorKind* {.pure.} = enum
@@ -808,7 +818,7 @@ method handleMixMessages*(
     let (nextPeerId, nextAddr) = bytesToMultiAddr(nextHopBytes).valueOr:
       trace "Failed to convert bytes to multiaddress", err = error
       mix_messages_error.inc(labelValues = ["Intermediate", "INVALID_DEST"])
-      mixProto.refundUnwritten(claimEpoch)
+      mixProto.returnSlot(claimEpoch)
       return
 
     when defined(enable_mix_benchmarks):
@@ -856,13 +866,11 @@ method handleMixMessages*(
 
     let (outgoingPacket, proofToken) = (await proofGenFut).valueOr:
       error "Failed to generate spam protection proof for next hop", err = error
-      mixProto.refundUnwritten(claimEpoch)
+      mixProto.returnSlot(claimEpoch)
       return
 
-    # A packet whose first dial failed or was cancelled never left this node, so
-    # its slot can be refunded and its messageId reused. After any write attempt the
-    # next hop may hold the proof, and reissuing the messageId in this epoch
-    # would be an RLN double-signal.
+    # From here on, only a failed or cancelled first dial is refunded (see
+    # `refundUnwritten`).
     let conn =
       try:
         await mixProto.getConn(nextPeerId, @[nextAddr], @[MixProtocolID])
@@ -1180,8 +1188,8 @@ proc sendPacket(
   ## Applies the sender pre-send delay (mix.md §8.5.2 step 3.f) before the
   ## first-hop write to break burst timing correlation.
   ##
-  ## `claimEpoch` is the epoch of the caller's slot claim. The slot is refunded
-  ## if nothing was written.
+  ## `claimEpoch` is the epoch of the caller's slot claim. See `refundUnwritten`
+  ## for when the slot is returned.
 
   let label = $logConfig.logType
   let serialized = sphinxPacket.serialize()
@@ -1220,7 +1228,7 @@ proc sendPacket(
       hint = "Increase the minimum delay floor or reduce proof generation time"
 
   let (packetToSend, proofToken) = (await proofGenFut).valueOr:
-    mixProto.refundUnwritten(claimEpoch)
+    mixProto.returnSlot(claimEpoch)
     return err(error)
 
   when defined(enable_mix_benchmarks):
@@ -1236,10 +1244,8 @@ proc sendPacket(
   # This node did not select it.
   let ownFirstHop = logConfig.logType == Entry
 
-  # A packet whose first dial failed or was cancelled never left this node, so
-  # its messageId can be reused. After any write attempt the next hop may hold the
-  # proof: reissuing the messageId in this epoch would be an RLN double-signal,
-  # so the proof stays spent, including when a retry's redial fails.
+  # From here on, only a failed or cancelled first dial is refunded, not a
+  # retry's failed redial (see `refundUnwritten`).
   let conn =
     try:
       await mixProto.getConn(peerId, @[multiAddress], @[MixProtocolID])

@@ -266,6 +266,7 @@ type
     failing: bool
     failures: int
     wrongSize: bool
+    emptyToken: bool
     coverAtSend: bool
 
   FailingStream = ref object of Connection
@@ -285,7 +286,12 @@ method generateProofAsync(
     return err("no proof")
   inc self.generated
   let size = self.proofSize + ord(self.wrongSize)
-  return ok(ProofResult(proof: newSeq[byte](size), token: @[byte(self.generated)]))
+  let token =
+    if self.emptyToken:
+      @[]
+    else:
+      @[byte(self.generated)]
+  return ok(ProofResult(proof: newSeq[byte](size), token: token))
 
 method reclaimProofToken(
     self: FakeSpamProtection, token: seq[byte]
@@ -396,6 +402,12 @@ proc redirectHops(node: MixProtocol, hops: seq[MixProtocol], server: HoldingServ
     node.switch.peerStore[AddressBook][hop.peerId] = @[server.address()]
     node.switch.peerStore[LastSeenOutboundBook][hop.peerId] = Opt.some(server.address())
 
+proc closedServer(): Future[HoldingServer] {.async.} =
+  ## A server that refuses every dial.
+  let server = HoldingServer.new()
+  await server.close()
+  return server
+
 proc failWrites(node: MixProtocol) =
   ## Makes every write of `node` to a hop fail. The node opens a new stream
   ## after the first failure, and the write to that stream fails too.
@@ -434,6 +446,22 @@ suite "Slot refund - packet stages":
       ct.slotPool.nonCoverClaimed == 1
       spam[0].reclaimed == @[@[2.byte]]
     await kept.cancelAndWait()
+
+  asyncTest "send cancelled in wait with empty token keeps slot":
+    let (nodes, spam, delays) = setupNodes(5)
+    startAndDeferStop(nodes)
+    let ct = nodes[0].attachCover()
+    delays[0].delay = LongWait
+    spam[0].emptyToken = true
+
+    let send = nodes.sendToLast()
+    checkUntilTimeout:
+      spam[0].generated == 1
+
+    await send.cancelAndWait()
+    check:
+      ct.slotPool.nonCoverClaimed == 1
+      spam[0].reclaimCount == 0
 
   asyncTest "send cancelled during proof generation keeps slot":
     ## The provider may have used the message ID of a proof that it did not
@@ -581,10 +609,7 @@ suite "Slot refund - packet stages":
   asyncTest "send with failed dial refunds one slot and reclaims one proof":
     let (nodes, spam, delays) = setupNodes(5)
     startAndDeferStop(nodes)
-    # A closed server refuses the dial.
-    let server = HoldingServer.new()
-    nodes[0].redirectHops(nodes[1 .. 3], server)
-    await server.close()
+    nodes[0].redirectHops(nodes[1 .. 3], await closedServer())
     let ct = nodes[0].attachCover()
     delays[0].delay = LongWait
 
@@ -595,6 +620,32 @@ suite "Slot refund - packet stages":
       ct.slotPool.nonCoverClaimed == 1
       spam[0].reclaimed == @[@[2.byte]]
     await kept.cancelAndWait()
+
+  asyncTest "send with failed dial and empty token keeps slot":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    nodes[0].redirectHops(nodes[1 .. 3], await closedServer())
+    let ct = nodes[0].attachCover()
+    spam[0].emptyToken = true
+
+    check:
+      (await nodes.sendToLast()).isErr
+      spam[0].generated == 1
+      ct.slotPool.nonCoverClaimed == 1
+      spam[0].reclaimCount == 0
+
+  asyncTest "send with failed dial without spam protection refunds slot":
+    let (nodes, _, _) = setupNodes(5, withSpam = false)
+    startAndDeferStop(nodes)
+    nodes[0].redirectHops(nodes[1 .. 3], await closedServer())
+    let ct = nodes[0].attachCover()
+    let errorsBefore = errorCount("Entry", "SEND_FAILED")
+
+    check:
+      (await nodes.sendToLast()).isErr
+      # The send reached its dial, so it had claimed a slot.
+      errorCount("Entry", "SEND_FAILED") == errorsBefore + 1
+      ct.slotPool.nonCoverClaimed == 0
 
   asyncTest "send cancelled in write keeps slot and proof":
     ## The first hop may have a packet whose write failed, so a cancel in the
@@ -648,6 +699,25 @@ suite "Slot refund - packet stages":
     check:
       ct.slotPool.nonCoverClaimed == 0
       spam[^1].reclaimCount == 1
+
+  asyncTest "reply with failed dial and empty token keeps slot":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    # The SURB gives the server's address for the first hop.
+    nodes[0].redirectHops(nodes[1 .. 3], await closedServer())
+    let surb = nodes[0]
+      .buildSurb(rng().generate(SURBIdentifier), nodes[^1].peerId, nodes[^1].peerId)
+      .expect("SURB").surb
+    let ct = nodes[^1].attachCover()
+    spam[^1].emptyToken = true
+    let errorsBefore = errorCount("Reply", "SEND_FAILED")
+
+    check:
+      (await nodes[^1].sendSurbReply(surb, ReplyPayload)).isErr
+      errorCount("Reply", "SEND_FAILED") == errorsBefore + 1
+      spam[^1].generated == 1
+      ct.slotPool.nonCoverClaimed == 1
+      spam[^1].reclaimCount == 0
 
   asyncTest "forward stopped in wait refunds slot and reclaims proof":
     let (nodes, spam, delays) = setupNodes(5)
@@ -766,16 +836,29 @@ suite "Slot refund - packet stages":
   asyncTest "forward with failed dial refunds slot and reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
     startAndDeferStop(nodes)
-    # A closed server refuses the dial.
-    let server = HoldingServer.new()
-    await nodes.redirectForwards(server)
-    await server.close()
+    await nodes.redirectForwards(await closedServer())
     let covers = nodes[1 .. 3].mapIt(it.attachCover())
 
     check (await nodes.sendToLast()).isOk
     checkUntilTimeout:
       spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 1
     check covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 0
+
+  asyncTest "forward with failed dial and empty token keeps slot":
+    let (nodes, spam, _) = setupNodes(5)
+    startAndDeferStop(nodes)
+    await nodes.redirectForwards(await closedServer())
+    let covers = nodes[1 .. 3].mapIt(it.attachCover())
+    for provider in spam[1 .. 3]:
+      provider.emptyToken = true
+    let errorsBefore = errorCount("Intermediate", "DIAL_FAILED")
+
+    check (await nodes.sendToLast()).isOk
+    checkUntilTimeout:
+      errorCount("Intermediate", "DIAL_FAILED") == errorsBefore + 1
+    check:
+      covers.mapIt(it.slotPool.nonCoverClaimed).foldl(a + b) == 1
+      spam[1 .. 3].mapIt(it.reclaimCount).foldl(a + b) == 0
 
   asyncTest "forward stopped in dial refunds slot and reclaims proof":
     let (nodes, spam, _) = setupNodes(5)
