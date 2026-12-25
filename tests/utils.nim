@@ -3,7 +3,7 @@
 
 {.used.}
 
-import std/tables
+import std/[importutils, tables]
 import chronos, metrics, results, strformat
 import
   libp2p/
@@ -15,6 +15,7 @@ import libp2p_mix/spam_protection
 import libp2p_mix/curve25519
 import libp2p_mix/delay_strategy
 import libp2p_mix/mix_metrics
+import libp2p_mix/poisson_cover_traffic
 
 import ./tools/crypto
 import ./[mock_mix, spam_protection_impl]
@@ -35,6 +36,54 @@ proc createSwitch*(
     .withMplex()
     .withNoise()
     .build()
+
+proc passThroughProver*(): GenerateAndAppendProofProc =
+  ## Returns each packet unchanged, with no proof appended.
+  return proc(
+      packet: seq[byte], epoch: uint64
+  ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+    return ok(packet)
+
+privateAccess(PoissonRateCoverTraffic)
+
+proc newManualClock*(
+    T: typedesc[PoissonRateCoverTraffic],
+    totalSlots: int = 100,
+    queueLimit: int = 8,
+    withSupply: bool = false,
+    epoch: uint64 = 0,
+): T =
+  ## A clock whose ticks and epochs the test drives: a tick mean of 100 weeks keeps
+  ## its own ticks away. Unless `withSupply`, ticks build loops on demand.
+  let ct = T.new(
+    rng = rng(),
+    totalSlots = totalSlots,
+    baseSlots = totalSlots,
+    tickMean = 100.weeks,
+    queueLimit = queueLimit,
+  )
+  if not withSupply:
+    ct.supplyTarget = 0
+  ct.useExternalEpochs()
+  ct.setProofGenerator(passThroughProver())
+  ct.onEpochChange(epoch)
+  ct
+
+proc newManualClock*(
+    totalSlots: int = 100,
+    queueLimit: int = 8,
+    withSupply: bool = false,
+    epoch: uint64 = 0,
+): PoissonRateCoverTraffic =
+  PoissonRateCoverTraffic.newManualClock(totalSlots, queueLimit, withSupply, epoch)
+
+proc holdBuildGate*(
+    ct: PoissonRateCoverTraffic, release: AsyncEvent
+) {.async: (raises: [CancelledError]).} =
+  ## Holds the build gate of `ct` until `release` fires. Await it to know that the
+  ## gate is free.
+  ct.withBuildGate:
+    await release.wait()
 
 proc setupMixNode[T: MixProtocol](
     mixNodeInfo: MixNodeInfo,
@@ -326,3 +375,14 @@ proc readUntilEnd*(conn: Connection) {.async: (raises: [CancelledError]).} =
     return
   except LPStreamError as exc:
     raiseAssert "reading a hop stream failed: " & exc.msg
+
+proc mockSendPacket*(
+    sentPackets: ref seq[seq[byte]], outcome: SendOutcome = Sent
+): SendPacketProc =
+  ## Records each proved packet it sends, and reports `outcome`.
+  return proc(
+      ready: ReadyPacket, proved: seq[byte]
+  ): Future[SendOutcome] {.async: (raises: [CancelledError]).} =
+    if outcome == Sent:
+      sentPackets[].add(proved)
+    return outcome
