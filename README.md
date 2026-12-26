@@ -21,7 +21,7 @@ code follows the spec, not the other way round.
 | Spec | LIP | Link |
 |---|---|---|
 | **LIBP2P-MIX** — core mix protocol, Sphinx packet construction & handling | 99 | [lip.logos.co/ift-ts/raw/mix.html](https://lip.logos.co/ift-ts/raw/mix.html) |
-| **Mix Cover Traffic** — constant-rate cover traffic, slot accounting, epoch handling | TBD | [lip.logos.co/ift-ts/raw/mix-cover-traffic.html](https://lip.logos.co/ift-ts/raw/mix-cover-traffic.html) |
+| **Mix Cover Traffic** — Poisson origination clock, slot accounting, epoch handling | 161 | [lip.logos.co/anoncomms/raw/mix-cover-traffic.html](https://lip.logos.co/anoncomms/raw/mix-cover-traffic.html) |
 | **Mix Key Rotation** — local-timer mix key rotation, grace window, per-key replay tables | TBD | [lip.logos.co/anoncomms/raw/mix-key-rotation.html](https://lip.logos.co/anoncomms/raw/mix-key-rotation.html) |
 | **RLN DoS Protection for Mixnet** — per-hop RLN proof, membership tree | 144 | [lip.logos.co/ift-ts/raw/mix-spam-protection-rln.html](https://lip.logos.co/ift-ts/raw/mix-spam-protection-rln.html) |
 | **Mix DoS Protection** — abstract spam-protection interface | TBD | [lip.logos.co/ift-ts/raw/mix-dos-protection.html](https://lip.logos.co/ift-ts/raw/mix-dos-protection.html) |
@@ -34,7 +34,7 @@ libp2p_mix/               Protocol implementation (25 modules)
   ├── mix_protocol.nim    Core mix protocol (mounts on a libp2p Switch)
   ├── sphinx.nim          Sphinx packet format with LIONESS payload encryption
   ├── key_rotation.nim    Mix key ring, replay tables, and rotation config
-  ├── cover_traffic.nim   Constant-rate cover-traffic generator
+  ├── poisson_cover_traffic.nim  Origination clock, slot pool and loop supply
   ├── exit_layer.nim      Exit-node behaviour & dest read framing
   ├── entry_connection.nim/exit_connection.nim/reply_connection.nim
   ├── padding.nim         Fixed-size payload padding
@@ -155,42 +155,86 @@ A reference RLN-based implementation lives in
 ### Cover traffic & delay strategies
 
 By default `MixProtocol` uses `ExponentialDelayStrategy` (mean 100 ms) for
-per-hop delays and the sender pre-send hold (mix.md §8.5.2 step 3.f). When
-`spamProtection` is enabled the default is `SpamProtectionDelayStrategy`
-instead, which adds a 100 ms delay floor so proof generation cannot set the
-send time. Override only when you need a different mean, a different floor, or
-a lab-only strategy such as `NoSamplingDelayStrategy`. Cover transmissions
-apply the same pre-send hold, sampled from the configured strategy, so cover
-is not the only traffic class departing exactly on its emission schedule.
+per-hop delays and for the sender pre-send hold (mix.md §8.5.2 step 3.f), which
+on a node with cover traffic applies to SURB replies only. When `spamProtection`
+is enabled the default is `SpamProtectionDelayStrategy` instead, which adds a
+100 ms delay floor so proof generation cannot set the send time. Override only
+when you need a different mean, a different floor, or a lab-only strategy such
+as `NoSamplingDelayStrategy`.
+
+With cover traffic, every origination leaves on a tick of a Poisson origination
+clock: a tick carries the oldest waiting send, else a loop packet. A waiting
+packet whose path records grew too old keeps its place while it is rebuilt, and
+the packets behind it go first. Sends are built when they are submitted and wait
+in the origination queue for a tick, which replaces the pre-send hold. A SURB
+reply waits for no tick: like a forwarded packet, it has its own delay, the
+pre-send hold. Each tick counts against the origination share, `floor(R_base /
+L)` of the epoch's slots. Forwarded packets and SURB replies count against the
+forwarding share, the rest, and are dropped when it is used up. Every mix node
+that forwards traffic must run the clock, so a forwarding node must configure
+`coverConf` or `coverTraffic`, and it must keep `R_node` below `P` divided by its
+mean proving time (Mix Cover Traffic spec §5.1). A node that only initiates
+should configure neither (Mix Cover Traffic spec §6).
+
+A send waits for a tick behind those queued before it, so when changing
+`queueLimit`, `P` or the reply timeout, keep the reply timeout above the wait
+for `queueLimit` ticks, about one epoch at the defaults (Mix Cover Traffic spec
+§5.2).
+
+With `coverConf`, the node builds the clock itself, with `P` from the spam
+protection's `epochDuration` and `R_node` from its membership's rate limit:
 
 ```nim
-let ct = ConstantRateCoverTraffic.new(
-  totalSlots = 10, epochDuration = 10.seconds, useInternalEpochTimer = true
+let mix = MixProtocol.new(
+  mixNodeInfo, switch,
+  spamProtection = Opt.some(spamProtection),
+  coverConf = Opt.some(CoverConf(baseSlots: 100)), # R_base, the same on every node
 )
+```
 
-# Optional: custom means (hop mean vs independent sender-hold mean)
-let delay = DelayStrategy(
-  ExponentialDelayStrategy.new(
-    meanDelay = 100,
-    rng = switch.rng,
-    initialMeanDelay = 100,
-  )
+The clock runs while the provider reports, through `setMembership`, a `Ready`
+membership with a rate limit of at least `baseSlots`. At any other time,
+including when the provider never reports one, the node rejects its own sends,
+the packets it should forward and its SURB replies. The first rate limit applies
+at once, and a later one changes the forwarding share from the next epoch.
+
+With `coverTraffic` instead, the host builds the clock, which runs whatever the
+membership:
+
+```nim
+let ct = PoissonRateCoverTraffic.new(
+  totalSlots = 100, # R_node, this node's rate limit per epoch
+  baseSlots = 100, # R_base, the same on every node
+  epochDuration = 10.seconds,
+  rng = switch.rng,
 )
 
 let mix = MixProtocol.new(
   mixNodeInfo, switch,
+  spamProtection = Opt.some(spamProtection),
   coverTraffic = Opt.some(CoverTraffic(ct)),
-  delayStrategy = Opt.some(delay),
 )
 ```
 
-Custom cover-traffic integrations must use the asynchronous, epoch-aware
-callback signatures introduced in this release. Builders now have the form
-`proc(epoch: uint64): Future[Result[CoverPacketBuild, string]]`, and senders
-receive the claimed epoch as a fourth argument. The epoch must be preserved so
-proof work can be discarded safely when an epoch changes. Proof generators
-return the packet and the token of its proof as a `CoverProofResult`. A node
-with spam protection must set a token reclaimer with `setProofTokenReclaimer`.
+With spam protection, the clock takes its epochs from it and runs no epoch timer
+of its own, so the slot pool resets only when the DoS protection's epoch
+changes. The provider must call `notifyEpochChange` at every epoch boundary:
+without it, the shares are never refilled, so once they are used up every tick
+is silent and every forwarded packet and SURB reply is dropped. The tick mean
+defaults to the shortest one whose tick count exceeds the origination share in
+at most `silentEpochTolerance` of epochs (default 0.01, giving 0.48 s for the
+values above). The tick mean and `silentEpochTolerance` must be the same on
+every node.
+
+The node keeps no count of loop returns and exposes neither its origination
+queue depth nor its loop supply size, because together with the tick rate each
+gives the node's real traffic. Its other metrics and its logs still count its own
+messages and replies, so do not export them from a deployment (Mix Cover Traffic
+spec §9.2).
+
+The spam protection provider picks the message index of each proof. It must
+never use an index twice in an epoch, including when a tick and a forwarded
+packet ask for proofs at the same time.
 
 ## Message-oriented transport integration
 
@@ -260,8 +304,9 @@ single request. A host running several plug-ins should register it once and
 route replies by identifier. Return `Unhandled` for unknown identifiers so
 Mix can deliver replies to its own connections.
 
-Both APIs draw on the same slot pool, cover traffic and spam protection. A
-send rejected for lack of slots is not queued. Use
+Both APIs share the node's spam protection and, when it is configured, its
+cover traffic: a send then waits for a tick, and a send that finds the
+origination queue full is rejected. Use
 `getMaxServicePayloadSize(service)` when sizing message frames, including any
 serialized SURBs carried inside the payload.
 
@@ -296,16 +341,22 @@ the recipient holds the block, and wipe retained credentials by their expiry.
 The transit allowance covers supply delivery and reply transit under the
 configured Mix timing assumptions. Plug-ins must account for time spent waiting
 and retrying; passing a SURB to `sendWithSurb` does not enforce these bounds.
-Without rotation these fields are absent. Call `wipe` when retiring a credential.
+With cover traffic, a SURB embedded in a service send is never rebuilt, and the
+send can wait up to about one epoch for its tick; that wait counts against
+`dispatchBefore` (Mix Key Rotation spec §5). Without rotation these fields are
+absent. Call `wipe` when retiring a credential.
 
 Both service-send overloads and `sendWithSurb` participate in protocol shutdown.
 Stopping the protocol ends pending sends with an error; caller cancellation
-propagates. Slots and completed proofs are refunded only when no write was
-attempted. If a completed proof has an empty token, its slot stays claimed. An
-interrupted proof can retain its slot because its provider may already have
-spent the message ID. Delivery and raw-reply callbacks must handle recoverable
-errors internally; their effect types allow only cancellation to escape.
-Exit-is-destination dispatch is available without a compile-time flag.
+propagates, and a cancelled send still waiting for its tick leaves the queue.
+Once a proof exists, a tick gives nothing back, and a forward or SURB reply that
+writes nothing gets its slot and proof token back only while the slot's epoch
+lasts and the token is not empty (without DoS protection there is no token, and
+the slot comes back). Without cover traffic, a send or reply that writes nothing
+gets its token back. A failed or interrupted proof keeps its slot. Delivery and
+raw-reply callbacks must handle recoverable errors internally; their effect
+types allow only cancellation to escape. Exit-is-destination dispatch is
+available without a compile-time flag.
 
 ## Building & running
 
@@ -548,7 +599,7 @@ logos-co/nim-libp2p-mix#13 for the discussion behind this.
 | Flag | Purpose |
 |---|---|
 | `-d:metrics` | Enable Prometheus-style metric counters (test-time default). |
-| `-d:enable_mix_benchmarks` | Compile in benchmark/timing helpers from `libp2p_mix/benchmark.nim`. |
+| `-d:enable_mix_benchmarks` | Compile in benchmark/timing helpers from `libp2p_mix/benchmark.nim`. A benchmark build logs each message it sends or handles and writes its metadata before every packet, so it must not run in a deployment. |
 
 ## License
 

@@ -10,7 +10,7 @@ import libp2p/stream/connection
 import chronos
 from ./libp2p_mix/serialization import
   SURB, SURBIdentifier, deserializeSurb, serializeSurb
-from ./libp2p_mix/cover_traffic import CoverConf
+from ./libp2p_mix/poisson_cover_traffic import CoverConf
 from ./libp2p_mix/sphinx import wipe, ReplyCredential, RawSurbReply, identifier
 
 export toConnection
@@ -39,7 +39,7 @@ export DestReadBehavior
 export registerDestReadBehavior
 export localMixPubInfo
 export setLocalMultiAddr
-export buildCoverPacket
+export buildLoopPacket
 export sendCoverPacket
 export sendSurbReply
 export SURB

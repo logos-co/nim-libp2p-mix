@@ -15,9 +15,9 @@ const DefaultSurbs = uint8(1)
 const DefaultReplyTimeout = chronos.seconds(30)
   ## How long `readOnce` waits for a mix reply before giving up.
   ##
-  ## Roughly 75x the expected round trip (two delayed hops each way at the
-  ## default 100ms mean) and comfortably above the worst case implied by the
-  ## exponential delay tail, so it will not fire on a merely slow reply.
+  ## Covers the hop delays each way and, with cover traffic, a request's wait of at
+  ## most `queueLimit` ticks: about 10 s with the default 10 s epoch (Mix Cover
+  ## Traffic spec §5.2). Set `replyTimeout` higher for a longer epoch.
 
 type MixDialer* = proc(
   msg: sink seq[byte], codec: string, destination: MixDestination

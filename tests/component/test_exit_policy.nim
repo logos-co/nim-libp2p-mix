@@ -10,7 +10,7 @@ import libp2p/crypto/[crypto, secp]
 import libp2p/protocols/protocol
 import libp2p/stream/connection
 import libp2p_mix
-import libp2p_mix/[mix_protocol, cover_traffic]
+import libp2p_mix/[mix_protocol, poisson_cover_traffic]
 import ../tools/[crypto, unittest]
 
 type
@@ -72,7 +72,7 @@ proc defaultExitDelivery() {.async.} =
   var infos = MixNodeInfo.generateRandomMany(5, testRng)
   var switches: seq[Switch]
   var protos: seq[MixProtocol]
-  let cover = CoverCounter(slotPool: SlotPool.new(100))
+  let cover = CoverCounter(slotPool: SlotPool.new(100, originationShareFor(100)))
   let local = Counter()
   let external = Counter()
   for i in 0 ..< infos.len:
@@ -116,12 +116,15 @@ proc defaultExitDelivery() {.async.} =
   doAssert local.received == 1
   doAssert external.received == 1
 
-  let packet = (await protos[4].buildCoverPacket()).expect("build cover loop")
-  (
-    await protos[4].sendCoverPacket(
-      packet.firstHopPeerId, packet.firstHopAddr, packet.packet
-    )
-  ).expect("send cover loop")
+  # Written straight to the first hop: a node with cover traffic sends loops
+  # only on its ticks, and this strategy has no clock.
+  let packet = (await protos[4].buildLoopPacket()).expect("build cover loop")
+  let conn = await switches[4].dial(
+    packet.firstHopPeerId, @[packet.firstHopAddr], @[MixProtocolID]
+  )
+  defer:
+    await conn.close()
+  await conn.writeLp(packet.packet)
   checkUntilTimeout:
     cover.received == 1
   echo "PASS: default local/external exit delivery and cover loop received"

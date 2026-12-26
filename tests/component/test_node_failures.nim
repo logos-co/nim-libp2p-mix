@@ -426,7 +426,7 @@ suite "Mix Protocol - Node Failures":
       discard await nrProto.receivedMessages.get().wait(5.seconds)
       await conn.close()
 
-      let cover = await sender.buildCoverPacket()
+      let cover = await sender.buildLoopPacket()
       check cover.isOk
 
   asyncTest "the pool size check does not count a destination with no hop address":
@@ -520,7 +520,7 @@ suite "Mix Protocol - Node Failures":
     discard sender.addUnusableMember()
     let lowPoolBefore = errorCount("Cover", "LOW_MIX_POOL")
 
-    let cover = await sender.buildCoverPacket()
+    let cover = await sender.buildLoopPacket()
     check:
       cover.isErr
       errorCount("Cover", "LOW_MIX_POOL") == lowPoolBefore + 1
@@ -531,7 +531,7 @@ suite "Mix Protocol - Node Failures":
     let sender = nodes[0]
     let lowPoolBefore = errorCount("Cover", "LOW_MIX_POOL")
 
-    let cover = await sender.buildCoverPacket()
+    let cover = await sender.buildLoopPacket()
     check:
       cover.isErr
       errorCount("Cover", "LOW_MIX_POOL") == lowPoolBefore + 1
@@ -581,7 +581,7 @@ suite "Mix Protocol - Node Failures":
       ),
       0,
     )
-    discard await node.buildCoverPacket()
+    discard await node.buildLoopPacket()
     check mix_pool_size.value == 2
 
   asyncTest "a node with the public hop address policy has no usable peer on the local host":

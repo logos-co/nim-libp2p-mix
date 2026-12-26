@@ -78,13 +78,6 @@ method generateProofAsync*(
   ## existing providers compatible when their proofs do not bind an epoch.
   return await self.generateProofAsync(bindingData)
 
-method precomputeCoverProofs*(self: SpamProtection): bool {.base, gcsafe, raises: [].} =
-  ## Return true when cover proofs are safe to generate during packet
-  ## precomputation. Providers with durable, non-reclaimable allocations must
-  ## override this method and return false so proofs are generated at
-  ## transmission. The default preserves existing provider behavior.
-  true
-
 method reclaimProofToken*(
     self: SpamProtection, token: seq[byte]
 ) {.base, gcsafe, raises: [].} =
@@ -94,15 +87,6 @@ method reclaimProofToken*(
   ## The concrete implementation may reclaim internal resources (e.g., rate limit slots).
   ## Default: no-op.
   discard
-
-method isProofTokenValid*(
-    self: SpamProtection, token: seq[byte]
-): bool {.base, gcsafe, raises: [].} =
-  ## Check if a precomputed proof is still valid (e.g., its Merkle root
-  ## is still in the acceptable window). Called before sending a prebuilt
-  ## cover packet. If false, the packet should be discarded and rebuilt.
-  ## Default: always valid.
-  true
 
 method verifyProof*(
     self: SpamProtection, encodedProofData: seq[byte], bindingData: seq[byte]

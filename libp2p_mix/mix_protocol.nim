@@ -7,7 +7,7 @@ import
   ./[
     curve25519, delay, padding, mix_message, mix_node, sphinx, serialization,
     tag_manager, mix_metrics, exit_layer, multiaddr, exit_connection, spam_protection,
-    delay_strategy, pool, cover_traffic, surb_store, key_rotation,
+    delay_strategy, pool, poisson_cover_traffic, surb_store, key_rotation,
   ]
 import libp2p/protocols/protocol
 import libp2p/stream/[connection, lpstream]
@@ -75,13 +75,18 @@ type
     async: (raises: [CancelledError])
   .}
 
-  CoverState = object ## Membership-driven cover lifecycle.
-    conf: Opt[CoverConf]
-    pending: Opt[CoverTraffic]
-      ## Replaces `coverTraffic` at the next epoch boundary; see `followMembership`.
-    lastEpoch: Opt[uint64] ## The last epoch spam protection announced.
-    stopping: seq[Future[void]]
-      ## Bounded cover stops started from callbacks, awaited by `stop`.
+  CoverState = object ## Lifecycle of the cover traffic.
+    baseSlots: Opt[int]
+      ## The rate limit a membership needs to be usable, set with `coverConf`.
+    usable: Opt[bool] ## The last membership seen, for logging its changes.
+    limitApplied: bool ## Whether the slot pool has a membership's rate limit.
+    running: bool ## Whether `runCover` last started the cover traffic.
+    driving: Future[void].Raising([]) ## The last `runCover`.
+
+  ForwardRejection = enum
+    ## Why a forwarded packet or a SURB reply gets no forwarding slot.
+    MembershipNotUsable = "the membership is not usable"
+    ForwardingShareUsedUp = "no forwarding slot is left in this epoch"
 
   MixProtocol* = ref object of LPProtocol
     mixNodeInfo: MixNodeInfo
@@ -117,8 +122,11 @@ type
     poolSizeLoop: Future[void] ## The timer that sets `mix_pool_size`.
     spamProtection: Opt[SpamProtection]
     delayStrategy: DelayStrategy
-    coverTraffic*: Opt[CoverTraffic]
+    coverTraffic: Opt[CoverTraffic]
+      ## Set only in `init`, which also wires the callbacks the cover traffic
+      ## uses.
     cover: CoverState
+    forwardingShareWarnedEpoch: Opt[uint64]
     keyRing: Opt[MixKeyRing]
     ongoingMixMessages: Table[uint64, Future[void]]
       ## In-flight handleMixMessages futures, cancelled on stop. Keyed so
@@ -390,16 +398,6 @@ proc writeLpWithRetry(
     let replacement = await mixProto.getConn(pid, addrs, codecs, failed = c)
     await replacement.writeLp(payload)
 
-proc writeLp(
-    mixProto: MixProtocol,
-    pid: PeerId,
-    addrs: seq[MultiAddress],
-    codecs: seq[string],
-    payload: seq[byte],
-) {.async: (raises: [DialFailedError, LPStreamError, CancelledError]).} =
-  let c = await mixProto.getConn(pid, addrs, codecs)
-  await mixProto.writeLpWithRetry(c, pid, addrs, codecs, payload)
-
 proc generateAndAppendProof(
     mixProto: MixProtocol,
     packet: seq[byte],
@@ -554,42 +552,97 @@ proc processWithKey(
       Opt.some(key.sharedSecret),
     )
 
-proc returnSlot(mixProto: MixProtocol, claimEpoch: uint64) {.raises: [].} =
-  ## Return a claimed slot. Does nothing without cover traffic.
+func rateLimitOf(membership: MixMembership): int {.raises: [].} =
+  ## `R_node`: one slot per proof the membership allows.
+  int(min(membership.rateLimit, uint64(int32.high)))
+
+func membershipUsable(mixProto: MixProtocol): bool {.raises: [].} =
+  ## Whether this node may originate, forward and reply. Always so unless
+  ## `coverConf` ties it to a membership.
+  let baseSlots = mixProto.cover.baseSlots.valueOr:
+    return true
+  let membership = mixProto.spamProtection.get().membership()
+  membership.state == MixMembershipState.Ready and membership.rateLimitOf() >= baseSlots
+
+proc claimForward(
+    mixProto: MixProtocol
+): Result[Opt[SlotClaim], ForwardRejection] {.raises: [].} =
+  ## Claims the forwarding slot of a packet to forward or a SURB reply, none
+  ## without cover traffic.
+  let ct = mixProto.coverTraffic.valueOr:
+    return ok(Opt.none(SlotClaim))
+  # Not whether the clock runs: a stop held by a proof delays its next start,
+  # and forwards need not wait for it.
+  if not mixProto.membershipUsable():
+    return err(MembershipNotUsable)
+  let claim = ct.slotPool.claimSlot(Forward).valueOr:
+    return err(ForwardingShareUsedUp)
+  ok(Opt.some(claim))
+
+proc recordForwardDrop(mixProto: MixProtocol, reason: ForwardRejection) {.raises: [].} =
+  ## Counts a forward dropped for `reason`, which may be exported (Mix Cover
+  ## Traffic spec §9.2). Warns once per epoch when the forwarding share is used up.
+  if reason == MembershipNotUsable:
+    mix_messages_error.inc(labelValues = ["Intermediate", "MEMBERSHIP_NOT_USABLE"])
+    return
   let ct = mixProto.coverTraffic.valueOr:
     return
-  ct.slotPool.unclaimSlot(claimEpoch)
+  mix_messages_error.inc(labelValues = ["Intermediate", "SLOT_EXHAUSTED"])
+  mix_slot_claim_rejected.inc(labelValues = ["forward"])
+  let epoch = ct.slotPool.epoch
+  if mixProto.forwardingShareWarnedEpoch != Opt.some(epoch):
+    mixProto.forwardingShareWarnedEpoch = Opt.some(epoch)
+    warn "Forwarding share exhausted, dropping forwarded packet", epoch
+
+proc returnSlot(mixProto: MixProtocol, claim: Opt[SlotClaim]) {.raises: [].} =
+  ## Return a claimed slot. Does nothing without cover traffic or a claim.
+  let ct = mixProto.coverTraffic.valueOr:
+    return
+  let slot = claim.valueOr:
+    return
+  ct.slotPool.returnSlot(slot)
+
+func fromEarlierEpoch(
+    mixProto: MixProtocol, claim: Opt[SlotClaim]
+): bool {.raises: [].} =
+  let slot = claim.valueOr:
+    return false
+  let ct = mixProto.coverTraffic.valueOr:
+    return false
+  not ct.slotPool.isCurrent(slot)
 
 proc refundUnwritten(
-    mixProto: MixProtocol, claimEpoch: uint64, proofToken: seq[byte]
+    mixProto: MixProtocol, claim: Opt[SlotClaim], proofToken: seq[byte]
 ) {.raises: [].} =
-  ## Refund a proved packet that this node did not write. An empty token keeps
-  ## the slot claimed (see `ProofResult.token`).
+  ## Refund a proved packet that this node did not write. An empty token, or a
+  ## claim from an earlier epoch, refunds nothing (see `ProofResult.token`).
   # Not for use after a write attempt: the next hop may hold the proof, and
-  # reusing its message ID in this epoch would be an RLN double-signal.
+  # reusing its message index in this epoch would be an RLN double-signal.
   let spamProtection = mixProto.spamProtection.valueOr:
-    mixProto.returnSlot(claimEpoch)
+    mixProto.returnSlot(claim)
+    return
+  if mixProto.fromEarlierEpoch(claim):
+    # Its message index may be in use in the current epoch.
     return
   if proofToken.len == 0:
     return
+  # Assumes the mechanism releases the message index, since
+  # `reclaimProofToken` does not report whether it did.
   spamProtection.reclaimProofToken(proofToken)
-  mixProto.returnSlot(claimEpoch)
+  mixProto.returnSlot(claim)
 
 proc refundCancelledHold(
     mixProto: MixProtocol,
-    claimEpoch: uint64,
+    claim: Opt[SlotClaim],
     proofGen: Future[Result[tuple[packet: seq[byte], proofToken: seq[byte]], string]],
 ) {.async: (raises: []).} =
-  ## Refund a packet that was cancelled in its hold, the wait before its first
-  ## dial. A proof can still finish after the cancel, so this procedure cancels
-  ## the proof generation and waits for it to end. If the cancel ended it, the
-  ## slot stays claimed, because the provider may have used the message ID.
+  ## Refunds a packet cancelled in its hold (see `refundUnwritten`) if its proof
+  ## finished. Otherwise the slot stays claimed (Mix Cover Traffic spec §4.2).
   await proofGen.cancelAndWait()
   if proofGen.completed():
     let proved = proofGen.value().valueOr:
-      mixProto.returnSlot(claimEpoch)
       return
-    mixProto.refundUnwritten(claimEpoch, proved.proofToken)
+    mixProto.refundUnwritten(claim, proved.proofToken)
 
 type
   ReplyRecoveryErrorKind* {.pure.} = enum
@@ -705,11 +758,13 @@ method handleMixMessages*(
       return
 
     if isCoverTraffic(deserialized):
-      trace "Cover packet received (loop), discarding",
-        peerId = mixProto.mixNodeInfo.peerId
-      mix_cover_received.inc()
-      if mixProto.coverTraffic.isSome:
-        mixProto.coverTraffic.get().onCoverReceived()
+      let ct = mixProto.coverTraffic.valueOr:
+        trace "Cover packet received (loop), discarding",
+          peerId = mixProto.mixNodeInfo.peerId
+        return
+      # Not logged: each line would export the count of loop returns
+      # (Mix Cover Traffic spec §9.2).
+      ct.onCoverReceived()
       return
 
     if processedSP.destination == Hop():
@@ -794,20 +849,11 @@ method handleMixMessages*(
       peerId = mixProto.mixNodeInfo.peerId, multiAddr = mixProto.mixNodeInfo.multiAddr
     mix_messages_recvd.inc(labelValues = ["Intermediate"])
 
-    # Claim a slot for forwarding (Mix Cover Traffic spec §6.4)
-    var claimEpoch: uint64
-    if mixProto.coverTraffic.isSome:
-      let ct = mixProto.coverTraffic.get()
-      let claim = ct.slotPool.claimSlot()
-      if not claim.success:
-        warn "Slot exhaustion, dropping forwarded packet"
-        mix_messages_error.inc(labelValues = ["Intermediate", "SLOT_EXHAUSTED"])
-        mix_slot_claim_rejected.inc(labelValues = ["forward"])
-        return
-      claimEpoch = ct.slotPool.epoch
-      # Reclaim proof token from discarded cover packet for messageId reuse
-      if claim.reclaimedToken.len > 0 and mixProto.spamProtection.isSome:
-        mixProto.spamProtection.get().reclaimProofToken(claim.reclaimedToken)
+    # Claim a slot from the forwarding share before the mixing delay
+    # (Mix Cover Traffic spec §5.3).
+    let claim = mixProto.claimForward().valueOr:
+      mixProto.recordForwardDrop(error)
+      return
 
     let actualDelay = mixProto.delayStrategy.generateForIntermediate(processedSP.delay)
     trace "Computed delay", encodedDelay = processedSP.delay, actualDelay
@@ -818,7 +864,7 @@ method handleMixMessages*(
     let (nextPeerId, nextAddr) = bytesToMultiAddr(nextHopBytes).valueOr:
       trace "Failed to convert bytes to multiaddress", err = error
       mix_messages_error.inc(labelValues = ["Intermediate", "INVALID_DEST"])
-      mixProto.returnSlot(claimEpoch)
+      mixProto.returnSlot(claim)
       return
 
     when defined(enable_mix_benchmarks):
@@ -855,7 +901,7 @@ method handleMixMessages*(
     try:
       await allFutures(proofGenFut, delayFut)
     except CancelledError as e:
-      await mixProto.refundCancelledHold(claimEpoch, proofGenFut)
+      await mixProto.refundCancelledHold(claim, proofGenFut)
       raise e
 
     if mixProto.spamProtection.isSome and proofGenTimeMs > actualDelay.int64:
@@ -865,8 +911,8 @@ method handleMixMessages*(
         hint = "Increase the minimum delay floor or reduce proof generation time"
 
     let (outgoingPacket, proofToken) = (await proofGenFut).valueOr:
+      # The slot stays claimed, as in `refundCancelledHold`.
       error "Failed to generate spam protection proof for next hop", err = error
-      mixProto.returnSlot(claimEpoch)
       return
 
     # From here on, only a failed or cancelled first dial is refunded (see
@@ -879,10 +925,10 @@ method handleMixMessages*(
         if mixProto.started:
           error "Failed to dial next hop: ", err = exc.msg
           mix_messages_error.inc(labelValues = ["Intermediate", "DIAL_FAILED"])
-        mixProto.refundUnwritten(claimEpoch, proofToken)
+        mixProto.refundUnwritten(claim, proofToken)
         return
       except CancelledError as e:
-        mixProto.refundUnwritten(claimEpoch, proofToken)
+        mixProto.refundUnwritten(claim, proofToken)
         raise e
 
     try:
@@ -1113,12 +1159,17 @@ proc buildSurbs(
     numSurbs: uint8,
     destPeerId: PeerId,
     exitPeerId: PeerId,
-): Result[tuple[surbs: seq[SURB], session: Opt[SurbSession]], string] =
+): Result[
+    tuple[surbs: seq[SURB], session: Opt[SurbSession], dispatchBefore: Opt[Moment]],
+    string,
+] =
+  ## `dispatchBefore` is the earliest of the SURBs' own.
   if numSurbs == 0:
     # Fire-and-forget send: no reply expected, so nothing to register.
-    return ok((@[], Opt.none(SurbSession)))
+    return ok((@[], Opt.none(SurbSession), Opt.none(Moment)))
 
   var response: seq[SURB]
+  var dispatchBefore = Opt.none(Moment)
   let session = mixProto.surbStore.newSession()
 
   for _ in 0.uint8 ..< numSurbs:
@@ -1135,6 +1186,7 @@ proc buildSurbs(
       return err(error)
     if built.credentialsExpireAt.isSome:
       session.igroup.expireBy(built.credentialsExpireAt.get())
+    dispatchBefore = earliest(dispatchBefore, built.dispatchBefore)
 
     # The per-hop secrets move out of the SURB, and the store keeps the only
     # copy of the credentials, so none is left unwiped (Mix Key Rotation spec
@@ -1149,7 +1201,7 @@ proc buildSurbs(
 
     response.add(built.surb)
 
-  return ok((response, Opt.some(session)))
+  return ok((response, Opt.some(session), dispatchBefore))
 
 proc prepareMsgWithSurbs(
     mixProto: MixProtocol,
@@ -1158,13 +1210,16 @@ proc prepareMsgWithSurbs(
     numSurbs: uint8 = 0,
     destPeerId: PeerId,
     exitPeerId: PeerId,
-): Result[tuple[msg: seq[byte], session: Opt[SurbSession]], string] =
+): Result[
+    tuple[msg: seq[byte], session: Opt[SurbSession], dispatchBefore: Opt[Moment]],
+    string,
+] =
   let built = mixProto.buildSurbs(incoming, numSurbs, destPeerId, exitPeerId).valueOr:
     return err(error)
   let serialized = serializeMessageWithSURBs(msg, built.surbs).valueOr:
     built.session.get(nil).release()
     return err(error)
-  ok((serialized, built.session))
+  ok((serialized, built.session, built.dispatchBefore))
 
 type SendPacketLogType* = enum
   Entry
@@ -1176,25 +1231,92 @@ type SendPacketLogConfig = object
     startTime: Time
     metadata: Metadata
 
+proc recordFirstHopFailure(
+    mixProto: MixProtocol,
+    label: string,
+    peerId: PeerId,
+    ownFirstHop: bool,
+    failure: ref DialFailedError,
+) {.raises: [].} =
+  ## Count a failed dial of the first hop, and back off from a hop this node
+  ## selected. A dial that the stop ended is not a failure of the hop.
+  if not mixProto.started:
+    return
+  mix_messages_error.inc(labelValues = [label, "SEND_FAILED"])
+  if ownFirstHop:
+    mixProto.backOffHop(peerId, failure)
+
+template benchmarkMetadata(metadata: untyped): seq[byte] =
+  when defined(enable_mix_benchmarks):
+    metadata
+  else:
+    newSeq[byte]()
+
+proc writeFirstHop(
+    mixProto: MixProtocol,
+    peerId: PeerId,
+    multiAddr: MultiAddress,
+    packet: seq[byte],
+    label: string,
+    claim: Opt[SlotClaim],
+    proofToken: seq[byte],
+    ownFirstHop: bool,
+    metadata: seq[byte],
+): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+  ## Write a proved packet to its first hop, after a metadata frame (zeroed
+  ## when empty) in benchmark builds.
+  # Only a failed or cancelled first dial is refunded, not a retry's failed
+  # redial (see `refundUnwritten`).
+  let conn =
+    try:
+      await mixProto.getConn(peerId, @[multiAddr], @[MixProtocolID])
+    except DialFailedError as exc:
+      mixProto.recordFirstHopFailure(label, peerId, ownFirstHop, exc)
+      mixProto.refundUnwritten(claim, proofToken)
+      return err(fmt"Failed to dial to next hop ({peerId}, {multiAddr}): {exc.msg}")
+    except CancelledError as e:
+      mixProto.refundUnwritten(claim, proofToken)
+      raise e
+
+  try:
+    when defined(enable_mix_benchmarks):
+      let frame =
+        if metadata.len > 0:
+          metadata
+        else:
+          newSeq[byte](MetadataSize)
+      await mixProto.writeLpWithRetry(
+        conn, peerId, @[multiAddr], @[MixProtocolID], frame
+      )
+    await mixProto.writeLpWithRetry(
+      conn, peerId, @[multiAddr], @[MixProtocolID], packet
+    )
+  except DialFailedError as exc:
+    mixProto.recordFirstHopFailure(label, peerId, ownFirstHop, exc)
+    return err(fmt"Failed to redial next hop ({peerId}, {multiAddr}): {exc.msg}")
+  except LPStreamError as exc:
+    mix_messages_error.inc(labelValues = [label, "SEND_FAILED"])
+    return err(fmt"Failed to write to next hop ({peerId}, {multiAddr}): {exc.msg}")
+
+  mix_messages_forwarded.inc(labelValues = [label])
+  ok()
+
 proc sendPacket(
     mixProto: MixProtocol,
     peerId: PeerId,
     multiAddress: MultiAddress,
     sphinxPacket: SphinxPacket,
+    claim: Opt[SlotClaim],
     logConfig: SendPacketLogConfig,
-    claimEpoch: uint64,
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-  ## Send the wrapped message to the first mix node in the selected path.
-  ## Applies the sender pre-send delay (mix.md §8.5.2 step 3.f) before the
-  ## first-hop write to break burst timing correlation.
-  ##
-  ## `claimEpoch` is the epoch of the caller's slot claim. See `refundUnwritten`
-  ## for when the slot is returned.
+  ## Send a SURB reply, or a local message on a node without cover traffic.
+  ## `claim` is the forwarding slot of a reply.
 
   let label = $logConfig.logType
   let serialized = sphinxPacket.serialize()
 
-  # §8.5.2 step 3.f: hold before first-hop transmit (entry and SURB replies).
+  # mix.md §8.5.2 step 3.f, §8.7.3 step 3: hold before first-hop transmit (entry
+  # and SURB replies), to break burst timing correlation.
   # Overlap proof generation with the hold, same as the intermediate path, so
   # spam-proof work does not stack on top of the sampled delay.
   let initialDelay = mixProto.delayStrategy.generateForSender()
@@ -1218,7 +1340,7 @@ proc sendPacket(
   try:
     await allFutures(proofGenFut, delayFut)
   except CancelledError as e:
-    await mixProto.refundCancelledHold(claimEpoch, proofGenFut)
+    await mixProto.refundCancelledHold(claim, proofGenFut)
     raise e
 
   if mixProto.spamProtection.isSome and proofGenTimeMs > initialDelay.int64:
@@ -1228,7 +1350,6 @@ proc sendPacket(
       hint = "Increase the minimum delay floor or reduce proof generation time"
 
   let (packetToSend, proofToken) = (await proofGenFut).valueOr:
-    mixProto.returnSlot(claimEpoch)
     return err(error)
 
   when defined(enable_mix_benchmarks):
@@ -1240,50 +1361,20 @@ proc sendPacket(
         Opt.none(PeerId),
         Opt.some(peerId)
 
+  let metadata = benchmarkMetadata(logConfig.metadata.serialize())
+
   # The SURB gives the first hop of a reply.
   # This node did not select it.
-  let ownFirstHop = logConfig.logType == Entry
-
-  # From here on, only a failed or cancelled first dial is refunded, not a
-  # retry's failed redial (see `refundUnwritten`).
-  let conn =
-    try:
-      await mixProto.getConn(peerId, @[multiAddress], @[MixProtocolID])
-    except DialFailedError as exc:
-      # A dial that the stop ended is not a failure of the hop.
-      if mixProto.started:
-        mix_messages_error.inc(labelValues = [label, "SEND_FAILED"])
-        if ownFirstHop:
-          mixProto.backOffHop(peerId, exc)
-      mixProto.refundUnwritten(claimEpoch, proofToken)
-      return err(fmt"Failed to dial to next hop ({peerId}, {multiAddress}): {exc.msg}")
-    except CancelledError as e:
-      mixProto.refundUnwritten(claimEpoch, proofToken)
-      raise e
-
-  try:
-    when defined(enable_mix_benchmarks):
-      await mixProto.writeLpWithRetry(
-        conn, peerId, @[multiAddress], @[MixProtocolID], logConfig.metadata.serialize()
-      )
-    await mixProto.writeLpWithRetry(
-      conn, peerId, @[multiAddress], @[MixProtocolID], packetToSend
-    )
-  except DialFailedError as exc:
-    # A dial that the stop ended is not a failure of the hop.
-    if mixProto.started:
-      mix_messages_error.inc(labelValues = [label, "SEND_FAILED"])
-      if ownFirstHop:
-        mixProto.backOffHop(peerId, exc)
-    return err(fmt"Failed to redial next hop ({peerId}, {multiAddress}): {exc.msg}")
-  except LPStreamError as exc:
-    mix_messages_error.inc(labelValues = [label, "SEND_FAILED"])
-    return err(fmt"Failed to write to next hop ({peerId}, {multiAddress}): {exc.msg}")
-  except CancelledError as exc:
-    raise exc
-
-  mix_messages_forwarded.inc(labelValues = [label])
-  return ok()
+  return await mixProto.writeFirstHop(
+    peerId,
+    multiAddress,
+    packetToSend,
+    label,
+    claim,
+    proofToken,
+    ownFirstHop = logConfig.logType == Entry,
+    metadata = metadata,
+  )
 
 proc buildMessage(
     msg: sink seq[byte], codec: string
@@ -1342,7 +1433,15 @@ proc createSurb*(
   mixProto.rng.generate(id)
   mixProto.buildSurb(id, destination.peerId, destination.peerId)
 
-proc sendLocal(
+type PreparedLocal = object
+  ## A locally originated packet, wrapped and ready for its first hop.
+  sphinxPacket: SphinxPacket
+  firstHopPeerId: PeerId
+  firstHopAddr: MultiAddress
+  session: Opt[SurbSession] ## Reply credentials registered for its SURBs
+  recordsStaleAt: Opt[Moment]
+
+proc prepareLocalPacket(
     mixProto: MixProtocol,
     incoming: AsyncQueue[seq[byte]],
     msg: sink seq[byte],
@@ -1350,39 +1449,10 @@ proc sendLocal(
     destination: MixDestination,
     numSurbs: uint8,
     useLegacySurbEnvelope: bool,
-    destinationInfo: Opt[MixPubInfo] = Opt.none(MixPubInfo),
-): Future[Result[Opt[SurbSession], string]] {.
-    async: (raises: [CancelledError, LPStreamError])
-.} =
-  ## On success returns a handle to the reply credentials registered for this
-  ## send (or `Opt.none` when `numSurbs == 0`), so the caller can release them
-  ## promptly when its connection closes.
-  mix_messages_recvd.inc(labelValues = ["Entry"])
-  let envelopeSize =
-    if useLegacySurbEnvelope:
-      SurbLenSize + int(numSurbs) * SurbSize
-    else:
-      0
-  let capacity = payloadCapacity(codec, envelopeSize).valueOr:
-    mix_messages_error.inc(labelValues = ["Entry", "INVALID_SIZE"])
-    return err(error)
-  if msg.len > capacity:
-    mix_messages_error.inc(labelValues = ["Entry", "INVALID_SIZE"])
-    return err(
-      "message exceeds the codec and reply payload capacity, size: " & $msg.len &
-        ", capacity: " & $capacity
-    )
-
-  # Note: the cover-traffic slot is claimed further down, immediately before
-  # the packet is sent, so validation failures below never consume one.
-
-  var logConfig = SendPacketLogConfig(logType: Entry)
-  when defined(enable_mix_benchmarks):
-    # Assumes a fixed message layout whose first 16 bytes are the time at
-    # origin and msgId
-    logConfig.startTime = getTime()
-    logConfig.metadata = Metadata.deserialize(msg)
-
+    destinationInfo: Opt[MixPubInfo],
+): Result[PreparedLocal, string] {.raises: [].} =
+  ## Selects a path, registers the reply credentials of its SURBs and wraps the
+  ## message. On error no credentials stay registered.
   var
     publicKeys: seq[FieldElement] = @[]
     hop: seq[Hop] = @[]
@@ -1433,8 +1503,10 @@ proc sendLocal(
   let nextHopPeerId = pathHops[0].info.peerId
   let nextHopAddr = pathHops[0].info.multiAddr
   let exitPeerId = pathHops[^1].info.peerId
+  var pathStaleAt = Opt.none(Moment)
   for i, mixHop in pathHops:
     debug "Selected mix node: ", indexInPath = i
+    pathStaleAt = earliest(pathStaleAt, mixProto.nodePool.staleAt(mixHop.info.peerId))
     publicKeys.add(mixHop.info.mixPubKey)
     delays.add(
       if i != PathLength - 1:
@@ -1461,54 +1533,192 @@ proc sendLocal(
       ).valueOr:
         return err(fmt"Could not prepend SURBs: {error}")
     else:
-      (msg: move(msg), session: Opt.none(SurbSession))
+      (msg: move(msg), session: Opt.none(SurbSession), dispatchBefore: Opt.none(Moment))
 
   let session = prepared.session
 
-  # Past this point the reply credentials are registered. The caller gets the
-  # handle to them only when the send completes, so every other exit, a
-  # failure or a cancellation, releases them here.
-  var sent = false
-  defer:
-    if not sent:
-      session.get(nil).release()
-
   let message = buildMessage(move(prepared.msg), codec).valueOr:
+    session.get(nil).release()
     mix_messages_error.inc(labelValues = ["Entry", error[1]])
     return err(fmt"Error building message: {error[0]}")
 
-  # Wrap in Sphinx packet
   let sphinxPacket = wrapInSphinxPacket(
     message, publicKeys, delays, hop, destHop, mixProto.rng
   ).valueOr:
+    session.get(nil).release()
     mix_messages_error.inc(labelValues = ["Entry", "NON_RECOVERABLE"])
     return err(fmt"Failed to wrap in sphinx packet: {error}")
 
-  # Claim a slot for local origination (Mix Cover Traffic spec §6.3).
-  # Claimed here rather than on entry so that validation failures above never
-  # consume a slot.
-  var claimEpoch: uint64
-  if mixProto.coverTraffic.isSome:
-    let ct = mixProto.coverTraffic.get()
-    let claim = ct.slotPool.claimSlot()
-    if not claim.success:
-      mix_slot_claim_rejected.inc(labelValues = ["send"])
-      return err("No slots available in current epoch")
-    claimEpoch = ct.slotPool.epoch
-    # Reclaim proof token from discarded cover packet for messageId reuse
-    if claim.reclaimedToken.len > 0 and mixProto.spamProtection.isSome:
-      mixProto.spamProtection.get().reclaimProofToken(claim.reclaimedToken)
-
-  # Send the wrapped message to the first mix node in the selected path
-  (
-    await mixProto.sendPacket(
-      nextHopPeerId, nextHopAddr, sphinxPacket, logConfig, claimEpoch
+  ok(
+    PreparedLocal(
+      sphinxPacket: sphinxPacket,
+      firstHopPeerId: nextHopPeerId,
+      firstHopAddr: nextHopAddr,
+      session: session,
+      # The oldest record on the forward path or on a SURB's return path.
+      recordsStaleAt: earliest(pathStaleAt, prepared.dispatchBefore),
     )
-  ).isOkOr:
-    return err(error)
+  )
 
-  sent = true
+proc awaitTick(
+    ct: CoverTraffic, sent: OriginationFuture
+): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+  ## The result of an origination queued for a tick. A cancel withdraws it
+  ## from the queue, unless a tick has taken it.
+  try:
+    return await sent
+  except CancelledError as e:
+    ct.withdraw(sent)
+    raise e
+
+proc sendLocal(
+    mixProto: MixProtocol,
+    incoming: AsyncQueue[seq[byte]],
+    msg: sink seq[byte],
+    codec: string,
+    destination: MixDestination,
+    numSurbs: uint8,
+    useLegacySurbEnvelope: bool,
+    destinationInfo: Opt[MixPubInfo] = Opt.none(MixPubInfo),
+): Future[Result[Opt[SurbSession], string]] {.
+    async: (raises: [CancelledError, LPStreamError])
+.} =
+  ## On success returns a handle to the reply credentials registered for this
+  ## send (or `Opt.none` when `numSurbs == 0`), so the caller can release them
+  ## promptly when its connection closes.
+  mix_messages_recvd.inc(labelValues = ["Entry"])
+  let envelopeSize =
+    if useLegacySurbEnvelope:
+      SurbLenSize + int(numSurbs) * SurbSize
+    else:
+      0
+  let capacity = payloadCapacity(codec, envelopeSize).valueOr:
+    mix_messages_error.inc(labelValues = ["Entry", "INVALID_SIZE"])
+    return err(error)
+  if msg.len > capacity:
+    mix_messages_error.inc(labelValues = ["Entry", "INVALID_SIZE"])
+    return err(
+      "message exceeds the codec and reply payload capacity, size: " & $msg.len &
+        ", capacity: " & $capacity
+    )
+
+  when defined(enable_mix_benchmarks):
+    # Assumes a fixed message layout whose first 16 bytes are the time at
+    # origin and msgId
+    let startTime = getTime()
+    let metadata = Metadata.deserialize(msg)
+
+  # A copy of the message builds the packet again if its records grow too old
+  # while it waits for a tick (Mix Cover Traffic spec §5.1).
+  let retained =
+    if mixProto.coverTraffic.isSome and mixProto.keyRing.isSome:
+      msg
+    else:
+      newSeq[byte]()
+  # The caller gets the reply credentials only when the send completes, so a
+  # failure or a cancellation releases them here.
+  var session = Opt.none(SurbSession)
+  var completed = false
+  defer:
+    if not completed:
+      session.get(nil).release()
+  var prepared: PreparedLocal
+  mixProto.coverTraffic.withBuildGate:
+    # Checked inside the gate, because the queue can fill, or the clock stop,
+    # while a send waits for it.
+    if mixProto.coverTraffic.isSome:
+      ?mixProto.coverTraffic.get().checkAccepting()
+    prepared = ?mixProto.prepareLocalPacket(
+      incoming,
+      move(msg),
+      codec,
+      destination,
+      numSurbs,
+      useLegacySurbEnvelope,
+      destinationInfo,
+    )
+    session = prepared.session
+
+  let ct = mixProto.coverTraffic.valueOr:
+    var logConfig = SendPacketLogConfig(logType: Entry)
+    when defined(enable_mix_benchmarks):
+      logConfig.startTime = startTime
+      logConfig.metadata = metadata
+    ?(
+      await mixProto.sendPacket(
+        prepared.firstHopPeerId,
+        prepared.firstHopAddr,
+        prepared.sphinxPacket,
+        Opt.none(SlotClaim),
+        logConfig,
+      )
+    )
+    completed = true
+    return ok(session)
+
+  proc toTickReady(prepared: PreparedLocal): ReadyPacket {.raises: [].} =
+    var ready = ReadyPacket(
+      packet: prepared.sphinxPacket.serialize(),
+      firstHopPeerId: prepared.firstHopPeerId,
+      firstHopAddr: prepared.firstHopAddr,
+      recordsStaleAt: prepared.recordsStaleAt,
+    )
+    when defined(enable_mix_benchmarks):
+      ready.benchmark =
+        Opt.some(BenchmarkData(startTime: startTime, metadata: metadata))
+    ready
+
+  let rebuild =
+    if mixProto.keyRing.isSome:
+      Opt.some(
+        RebuildProc(
+          proc(): Result[ReadyPacket, string] {.raises: [].} =
+            let fresh = ?mixProto.prepareLocalPacket(
+              incoming, retained, codec, destination, numSurbs, useLegacySurbEnvelope,
+              destinationInfo,
+            )
+            # The rebuilt packet carries new SURBs, so the reply keys stored
+            # under the old identifiers go.
+            session.get(nil).release()
+            session = fresh.session
+            ok(fresh.toTickReady())
+        )
+      )
+    else:
+      Opt.none(RebuildProc)
+  let sent = ?ct.submit(prepared.toTickReady(), rebuild)
+  ?(await ct.awaitTick(sent))
+  completed = true
   return ok(session)
+
+template awaitLocalSend(
+    mixProto: MixProtocol, pending: typed, caller: string
+): untyped =
+  ## The result of `pending`, which is registered for `stop` to cancel. A send
+  ## that the stop ends gives an error.
+  block:
+    let send = pending
+    type SendResult = typeof(send.read())
+    let id = mixProto.nextLocalSendId
+    mixProto.nextLocalSendId.inc()
+    mixProto.ongoingLocalSends[id] = FutureBase(send)
+    let res =
+      try:
+        let sendRes = await send
+        # `stop` fails each send still waiting for a tick.
+        if sendRes.isErr and not mixProto.started and mixProto.coverTraffic.isSome:
+          SendResult.err(caller & ": mix protocol has stopped")
+        else:
+          sendRes
+      except CancelledError as exc:
+        # `stop` cancels each pending send. The caller did not, so it gets an
+        # error.
+        if mixProto.started:
+          raise exc
+        SendResult.err(caller & ": mix protocol has stopped")
+      finally:
+        mixProto.ongoingLocalSends.del(id)
+    res
 
 proc sendInternal(
     mixProto: MixProtocol,
@@ -1538,22 +1748,13 @@ proc sendInternal(
     useLegacySurbEnvelope,
     destinationInfo,
   )
-  let id = mixProto.nextLocalSendId
-  mixProto.nextLocalSendId.inc()
-  mixProto.ongoingLocalSends[id] = FutureBase(pending)
-  try:
-    return await pending
-  except CancelledError as exc:
-    # `stop` cancels each pending send. The caller did not, so it gets an error.
-    if not mixProto.started:
-      return err(caller & ": mix protocol has stopped")
-    raise exc
-  finally:
-    mixProto.ongoingLocalSends.del(id)
+  return mixProto.awaitLocalSend(pending, caller)
 
 proc sendSurbReply*(
     mixProto: MixProtocol, surb: SURB, msg: sink seq[byte]
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+  ## Sends `msg` along the path of `surb`. With cover traffic it takes a forwarding
+  ## slot, and fails when none is left (Mix Cover Traffic spec §5.4).
   if not mixProto.started:
     return err("sendSurbReply: mix protocol is not running")
   let (peerId, multiAddr) = surb.hop.get().bytesToMultiAddr().valueOr:
@@ -1563,22 +1764,20 @@ proc sendSurbReply*(
   let message = buildMessage(move(msg), "").valueOr:
     return err("could not build reply message: " & error[0])
 
-  let sphinxPacket = useSURB(surb, message)
-
-  var claimEpoch: uint64
-  if mixProto.coverTraffic.isSome:
-    let ct = mixProto.coverTraffic.get()
-    let claim = ct.slotPool.claimSlot()
-    if not claim.success:
-      mix_slot_claim_rejected.inc(labelValues = ["reply"])
-      return err("No slots available in current epoch")
-    claimEpoch = ct.slotPool.epoch
-    if claim.reclaimedToken.len > 0 and mixProto.spamProtection.isSome:
-      mixProto.spamProtection.get().reclaimProofToken(claim.reclaimedToken)
+  let claim = mixProto.claimForward().valueOr:
+    return err("could not send reply: " & $error)
+  var sphinxPacket: SphinxPacket
+  try:
+    mixProto.coverTraffic.withBuildGate:
+      sphinxPacket = useSURB(surb, message)
+  except CancelledError as e:
+    # No proof has used the slot yet.
+    mixProto.returnSlot(claim)
+    raise e
 
   (
     await mixProto.sendPacket(
-      peerId, multiAddr, sphinxPacket, SendPacketLogConfig(logType: Reply), claimEpoch
+      peerId, multiAddr, sphinxPacket, claim, SendPacketLogConfig(logType: Reply)
     )
   ).isOkOr:
     return err("could not send reply: " & error)
@@ -1659,17 +1858,7 @@ proc sendWithSurb*(
   ## treat the SURB as consumed once it invokes this operation, including when
   ## the result is an error.
   let pending = mixProto.sendSurbReply(surb, move(payload))
-  let id = mixProto.nextLocalSendId
-  mixProto.nextLocalSendId.inc()
-  mixProto.ongoingLocalSends[id] = FutureBase(pending)
-  try:
-    return await pending
-  except CancelledError as e:
-    if not mixProto.started:
-      return err("sendWithSurb: mix protocol has stopped")
-    raise e
-  finally:
-    mixProto.ongoingLocalSends.del(id)
+  return mixProto.awaitLocalSend(pending, "sendWithSurb")
 
 proc selectRandomNodes(
     mixProto: MixProtocol, count: int, excludePeerIds: HashSet[PeerId]
@@ -1684,11 +1873,11 @@ proc selectRandomNodes(
 
   mixProto.drawHops(available, count, "Cover")
 
-proc buildCoverPacket*(
-    mixProto: MixProtocol, epoch: uint64
-): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-  ## Build a cover Sphinx packet with a loop path (self = exit node),
-  ## random payload .
+proc buildLoopPacket*(
+    mixProto: MixProtocol
+): Future[Result[ReadyPacket, string]] {.async: (raises: [CancelledError]).} =
+  ## Build a loop packet without its proof: a path that returns to this node
+  ## and a random payload (Mix Cover Traffic spec §4.1).
   let nodes = mixProto.selectRandomNodes(
     PathLength - 1, [mixProto.mixNodeInfo.peerId].toHashSet
   ).valueOr:
@@ -1727,62 +1916,15 @@ proc buildCoverPacket*(
   ).valueOr:
     return err("Failed to wrap cover sphinx packet: " & error)
 
-  let serialized = sphinxPacket.serialize()
-  let (packetToSend, proofToken) =
-    if mixProto.spamProtection.isSome() and
-        not mixProto.spamProtection.get().precomputeCoverProofs():
-      (serialized, newSeq[byte]())
-    else:
-      (await mixProto.generateAndAppendProof(serialized, "Cover", Opt.some(epoch))).valueOr:
-        return err("Failed to generate proof for cover packet: " & error)
-
   let firstNode = nodes[0]
   return ok(
-    CoverPacketBuild(
-      packet: packetToSend,
+    ReadyPacket(
+      packet: sphinxPacket.serialize(),
       firstHopPeerId: firstNode.info.peerId,
       firstHopAddr: firstNode.info.multiAddr,
-      proofToken: proofToken,
       recordsStaleAt: recordsStaleAt,
     )
   )
-
-proc buildCoverPacket*(
-    mixProto: MixProtocol
-): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-  var epoch: uint64
-  if mixProto.coverTraffic.isSome:
-    epoch = mixProto.coverTraffic.get().slotPool.epoch
-  return await mixProto.buildCoverPacket(epoch)
-
-proc generateAndAppendCoverProof(
-    mixProto: MixProtocol, packet: seq[byte], epoch: Opt[uint64]
-): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-  if mixProto.spamProtection.isSome() and
-      not mixProto.spamProtection.get().precomputeCoverProofs():
-    let proved = await mixProto.generateAndAppendProof(packet, "Cover", epoch)
-    return proved.map(
-      proc(value: auto): CoverProofResult =
-        CoverProofResult(packet: value.packet, proofToken: value.proofToken)
-    )
-  return ok(CoverProofResult(packet: packet))
-
-proc writeCoverPacket(
-    mixProto: MixProtocol, peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte]
-): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-  try:
-    await mixProto.writeLp(peerId, @[multiAddr], @[MixProtocolID], packet)
-    mix_messages_forwarded.inc(labelValues = ["Cover"])
-    return ok()
-  except DialFailedError as exc:
-    # A dial that the stop ended is not a failure of the hop.
-    if mixProto.started:
-      mix_messages_error.inc(labelValues = ["Cover", "SEND_FAILED"])
-      mixProto.backOffHop(peerId, exc)
-    return err("Failed to dial for cover packet: " & exc.msg)
-  except LPStreamError as exc:
-    mix_messages_error.inc(labelValues = ["Cover", "SEND_FAILED"])
-    return err("Failed to write cover packet: " & exc.msg)
 
 proc sendCoverPacket*(
     mixProto: MixProtocol,
@@ -1791,102 +1933,116 @@ proc sendCoverPacket*(
     packet: seq[byte],
     epoch: Opt[uint64] = Opt.none(uint64),
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+  ## Prove a cover packet for `epoch` and write it to `peerId`. A node with cover
+  ## traffic refuses it: it originates only on ticks (Mix Cover Traffic spec §5.1).
   if not mixProto.started:
     return err("sendCoverPacket: mix protocol is not running")
-  let proved = (await mixProto.generateAndAppendCoverProof(packet, epoch)).valueOr:
+  if mixProto.coverTraffic.isSome:
+    return err("sendCoverPacket: cover traffic sends every origination on a tick")
+  let (proved, token) = (await mixProto.generateAndAppendProof(packet, "Cover", epoch)).valueOr:
     return err(error)
-  return await mixProto.writeCoverPacket(peerId, multiAddr, proved.packet)
+  return await mixProto.writeFirstHop(
+    peerId,
+    multiAddr,
+    proved,
+    "Cover",
+    Opt.none(SlotClaim),
+    token,
+    ownFirstHop = true,
+    metadata = @[],
+  )
+
+when defined(enable_mix_benchmarks):
+  proc tickMetadata(
+      mixProto: MixProtocol, ready: ReadyPacket
+  ): seq[byte] {.raises: [].} =
+    ## Logs the real message a tick carries and returns its metadata. The log tells
+    ## real ticks from loops, so benchmark builds must not run in a deployment.
+    let benchmark = ready.benchmark.valueOr:
+      return @[]
+    benchmarkLog "Sender",
+      mixProto.switch.peerInfo.peerId,
+      benchmark.startTime,
+      benchmark.metadata,
+      Opt.none(PeerId),
+      Opt.some(ready.firstHopPeerId)
+    benchmark.metadata.serialize()
+
+proc sendTickPacket(
+    mixProto: MixProtocol, ready: ReadyPacket, proved: seq[byte]
+): Future[SendOutcome] {.async: (raises: [CancelledError]).} =
+  let metadata = benchmarkMetadata(mixProto.tickMetadata(ready))
+  (
+    await mixProto.writeFirstHop(
+      ready.firstHopPeerId,
+      ready.firstHopAddr,
+      proved,
+      "Origination",
+      Opt.none(SlotClaim),
+      proofToken = @[],
+      ownFirstHop = true,
+      metadata = metadata,
+    )
+  ).isOkOr:
+    return NotSent
+  return Sent
 
 const CoverStopTimeout = 5.seconds
   ## How long a stop waits for cover traffic. A spam protection that ignores
-  ## cancellation can hold a pending cover proof, and with it the stop.
+  ## cancellation can hold a tick's proof, and with it the stop.
 
-proc wireCoverTraffic(mixProto: MixProtocol, ct: CoverTraffic) =
-  ct.setCoverPacketBuilder(
-    proc(
-        epoch: uint64
-    ): Future[Result[CoverPacketBuild, string]] {.async: (raises: [CancelledError]).} =
-      return await mixProto.buildCoverPacket(epoch)
-  )
-  ct.setCoverProofGenerator(
-    proc(
-        packet: seq[byte], epoch: uint64
-    ): Future[Result[CoverProofResult, string]] {.async: (raises: [CancelledError]).} =
-      return await mixProto.generateAndAppendCoverProof(packet, Opt.some(epoch))
-  )
-  ct.setCoverPacketSender(
-    proc(
-        peerId: PeerId, multiAddr: MultiAddress, packet: seq[byte], _: uint64
-    ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
-      return await mixProto.writeCoverPacket(peerId, multiAddr, packet)
-  )
-  ct.setSendDelaySampler(
-    proc(): Delay {.gcsafe, raises: [].} =
-      mixProto.delayStrategy.generateForSender()
-  )
-  if mixProto.spamProtection.isSome:
-    let sp = mixProto.spamProtection.get()
-    ct.setProofTokenValidator(
-      proc(token: seq[byte]): bool {.gcsafe, raises: [].} =
-        sp.isProofTokenValid(token)
-    )
-    ct.setProofTokenReclaimer(
-      proc(token: seq[byte]) {.gcsafe, raises: [].} =
-        sp.reclaimProofToken(token)
-    )
+proc runCover(mixProto: MixProtocol, ct: CoverTraffic) {.async: (raises: []).} =
+  ## Starts and stops `ct` until it runs exactly when the node is started and its
+  ## membership is usable, checking again after each wait.
+  while true:
+    let wanted = mixProto.started and mixProto.membershipUsable()
+    if wanted == mixProto.cover.running:
+      return
+    mixProto.cover.running = wanted
+    if wanted:
+      try:
+        await ct.start()
+      except CancelledError:
+        mixProto.cover.running = false
+        return
+    else:
+      await ct.stop()
 
-proc stopWithTimeout(ct: CoverTraffic) {.async: (raises: []).} =
-  ## Stops `ct`, waiting at most `CoverStopTimeout`. A stop that outlasts it
-  ## carries on in the background.
-  let stopping = ct.stop()
-  let timer = sleepAsync(CoverStopTimeout)
-  try:
-    discard await race(stopping, timer)
-  except CancelledError:
-    discard
-  if stopping.finished():
-    await timer.cancelAndWait()
-  else:
-    warn "Cover traffic did not stop in time, leaving it to finish",
-      timeout = CoverStopTimeout
-
-proc stopInBackground(mixProto: MixProtocol, ct: CoverTraffic) =
-  mixProto.cover.stopping.keepItIf(not it.finished())
-  let task = ct.stopWithTimeout()
-  if not task.finished():
-    mixProto.cover.stopping.add(task)
-
-proc startInBackground(mixProto: MixProtocol, ct: CoverTraffic) =
-  if not mixProto.started:
+proc driveCover(mixProto: MixProtocol) {.raises: [].} =
+  ## Brings the cover traffic in line with the node and its membership. A run
+  ## already in progress picks up the change after its current wait.
+  let ct = mixProto.coverTraffic.valueOr:
     return
-  proc run() {.async: (raises: []).} =
-    try:
-      await ct.start()
-    except CancelledError:
-      discard
+  if mixProto.cover.driving.isNil or mixProto.cover.driving.finished:
+    mixProto.cover.driving = mixProto.runCover(ct)
 
-  asyncSpawn run()
-
-proc onSpamEpoch(mixProto: MixProtocol, epoch: uint64) =
-  ## At an epoch boundary, cover traffic waiting in `cover.pending` replaces the
-  ## running one. The first announcement is no boundary: it comes mid-epoch.
-  ## An epoch not after the last one, from a restart or a clock step back, is
-  ## ignored: it would refill slots already used.
-  if mixProto.cover.lastEpoch.isSome() and epoch <= mixProto.cover.lastEpoch.get():
+proc followMembership(mixProto: MixProtocol) {.raises: [].} =
+  ## Applies the rate limit of a usable membership to the slot pool, and starts
+  ## or stops the cover traffic.
+  let ct = mixProto.coverTraffic.valueOr:
     return
-  let boundary = mixProto.cover.lastEpoch.isSome()
-  mixProto.cover.lastEpoch = Opt.some(epoch)
-  if boundary and mixProto.cover.pending.isSome():
-    let next = mixProto.cover.pending.get()
-    mixProto.cover.pending = Opt.none(CoverTraffic)
-    if mixProto.coverTraffic.isSome:
-      mixProto.stopInBackground(mixProto.coverTraffic.get())
-    mixProto.coverTraffic = Opt.some(next)
-    next.onEpochChange(epoch)
-    mixProto.startInBackground(next)
+  let baseSlots = mixProto.cover.baseSlots.valueOr:
     return
-  if mixProto.coverTraffic.isSome:
-    mixProto.coverTraffic.get().onEpochChange(epoch)
+  let membership = mixProto.spamProtection.get().membership()
+  let usable = mixProto.membershipUsable()
+  if usable:
+    let totalSlots = membership.rateLimitOf()
+    if mixProto.cover.limitApplied:
+      ct.slotPool.setNextTotalSlots(totalSlots)
+    else:
+      # At once, because the pool has had no limit before.
+      ct.slotPool.setTotalSlots(totalSlots)
+      mixProto.cover.limitApplied = true
+  elif membership.state == MixMembershipState.Ready:
+    error "Membership rate limit is below baseSlots, not running as a mix node",
+      rateLimit = membership.rateLimit, baseSlots
+  elif mixProto.cover.usable != Opt.some(false):
+    info "Membership is not usable, not running as a mix node",
+      membership = membership.state
+  if usable and mixProto.cover.usable != Opt.some(true):
+    info "Membership is usable, running as a mix node", rateLimit = membership.rateLimit
+  mixProto.cover.usable = Opt.some(usable)
+  mixProto.driveCover()
 
 method start*(mixProto: MixProtocol) {.async: (raises: [CancelledError]).} =
   await procCall LPProtocol(mixProto).start()
@@ -1896,25 +2052,26 @@ method start*(mixProto: MixProtocol) {.async: (raises: [CancelledError]).} =
   mixProto.surbStore.start()
   if mixProto.poolSizeLoop.isNil or mixProto.poolSizeLoop.finished:
     mixProto.poolSizeLoop = mixProto.runPoolSizeLoop()
-  if mixProto.coverTraffic.isSome:
-    await mixProto.coverTraffic.get().start()
+  # The clock already runs when this returns, so a send right after it is
+  # accepted. `join` keeps a cancelled start from cancelling the clock's.
+  mixProto.driveCover()
+  if not mixProto.cover.driving.isNil:
+    await mixProto.cover.driving.join()
 
 method stop*(mixProto: MixProtocol) {.async: (raises: []).} =
   ## Stop the cover traffic, cancel the hop dials, the pending sends and the
   ## in-flight handleMixMessages futures, retire the hop streams, then stop the
   ## `mix_pool_size` timer and the stores.
-  ##
-  ## Callbacks start no cover once `started` is cleared, and any bounded stops
-  ## they began are awaited.
   mixProto.started = false
-  if mixProto.coverTraffic.isSome:
-    await mixProto.coverTraffic.get().stopWithTimeout()
-  while mixProto.cover.stopping.len > 0:
-    let stops = move mixProto.cover.stopping
-    await noCancel allFutures(stops)
+  mixProto.driveCover()
+  if not mixProto.cover.driving.isNil:
+    # The timeout ends the `join`, and leaves the cover traffic to stop later.
+    if not await noCancel mixProto.cover.driving.join().withTimeout(CoverStopTimeout):
+      warn "Cover traffic did not stop in time, leaving it to finish",
+        timeout = CoverStopTimeout
 
   # The dials go first. A send that waits on its first dial then ends on its
-  # dial failure path, which refunds its slot and its proof.
+  # dial failure path, which refunds it as `refundUnwritten` describes.
   # An entry of `dialing` is the future of a dial and the addresses of that dial.
   # The mapIt takes the futures, and the stop cancels them below.
   let dials = toSeq(mixProto.dialing.values).mapIt(it.dial)
@@ -1948,66 +2105,45 @@ method stop*(mixProto: MixProtocol) {.async: (raises: []).} =
   await mixProto.surbStore.stop()
   mixProto.surbStore.clear()
 
-func slotsFor(membership: MixMembership): int =
-  ## R: one slot per proof the membership allows, so every slot can be proven.
-  int(min(membership.rateLimit, uint64(int32.high)))
-
-func currentCoverSlots(mixProto: MixProtocol): int =
-  if mixProto.cover.pending.isSome:
-    mixProto.cover.pending.get().slotPool.totalSlots
-  elif mixProto.coverTraffic.isSome:
-    mixProto.coverTraffic.get().slotPool.totalSlots
-  else:
-    0
-
-proc followMembership(mixProto: MixProtocol, membership: MixMembership) =
-  ## Runs cover from `coverConf` while `membership` is `Ready`, with R from it.
-  ##
-  ## Once spam protection has announced an epoch, that epoch may hold proofs no
-  ## slot counted, so new cover starts at the next epoch boundary and the
-  ## running cover keeps its pool until then. Before that, it starts at once.
-  let conf = mixProto.cover.conf.valueOr:
+proc attachCoverTraffic(mixProto: MixProtocol) {.raises: [].} =
+  ## Wires the cover traffic, if any, to this protocol.
+  let ct = mixProto.coverTraffic.valueOr:
     return
-  if membership.state != MixMembershipState.Ready:
-    if mixProto.currentCoverSlots() == 0:
-      return
-    mixProto.cover.pending = Opt.none(CoverTraffic)
-    if mixProto.coverTraffic.isSome:
-      let ct = mixProto.coverTraffic.get()
-      mixProto.coverTraffic = Opt.none(CoverTraffic)
-      mixProto.stopInBackground(ct)
-    info "Mix cover traffic off", membership = membership.state
-    return
-
-  let slots = membership.slotsFor()
-  if slots == mixProto.currentCoverSlots():
-    return
-  let ct = ConstantRateCoverTraffic.new(
-    totalSlots = slots,
-    epochDuration = mixProto.spamProtection.get().epochDuration,
-    coverRateFraction = conf.rateFraction,
-    enablePrecomputation = conf.enablePrecomputation,
-    precomputeBatchSize = conf.precomputeBatchSize,
-    # Spam protection announces the epochs; an own timer would advance them twice.
-    useInternalEpochTimer = false,
+  ct.setLoopBuilder(
+    proc(): Future[Result[ReadyPacket, string]] {.async: (raises: [CancelledError]).} =
+      return await mixProto.buildLoopPacket()
   )
-  mixProto.wireCoverTraffic(ct)
-  let fromNextEpoch = mixProto.cover.lastEpoch.isSome()
-  info "Mix cover traffic on",
-    slotsPerEpoch = slots,
-    fromNextEpoch = fromNextEpoch,
-    emissionInterval = ct.emissionInterval
-  if fromNextEpoch:
-    mixProto.cover.pending = Opt.some(CoverTraffic(ct))
+  ct.setProofGenerator(
+    proc(
+        packet: seq[byte], epoch: uint64
+    ): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+      # Epoch 0 means that none has been announced yet, so the provider picks it.
+      let proofEpoch =
+        if epoch > 0:
+          Opt.some(epoch)
+        else:
+          Opt.none(uint64)
+      # The token is dropped: a tick refunds nothing once it has a proof. All ticks
+      # share one label, so failure counts do not split real packets from loops.
+      let (proved, _) =
+        ?(await mixProto.generateAndAppendProof(packet, "Origination", proofEpoch))
+      return ok(proved)
+  )
+  ct.setPacketSender(
+    proc(
+        ready: ReadyPacket, proved: seq[byte]
+    ): Future[SendOutcome] {.async: (raises: [CancelledError]).} =
+      return await mixProto.sendTickPacket(ready, proved)
+  )
+  let spamProtection = mixProto.spamProtection.valueOr:
     return
-  if mixProto.coverTraffic.isSome:
-    mixProto.stopInBackground(mixProto.coverTraffic.get())
-  mixProto.coverTraffic = Opt.some(CoverTraffic(ct))
-  mixProto.startInBackground(ct)
-
-func coverTrafficPending*(mixProto: MixProtocol): bool =
-  ## True while cover traffic waits for the next epoch boundary.
-  mixProto.cover.pending.isSome()
+  # A second epoch source would reset the slot pool inside an epoch of the DoS
+  # protection and let it claim more than its shares.
+  ct.useExternalEpochs()
+  spamProtection.registerOnEpochChange(
+    proc(epoch: uint64) {.gcsafe, raises: [].} =
+      ct.onEpochChange(epoch)
+  )
 
 proc init*(
     mixProto: MixProtocol,
@@ -2025,10 +2161,6 @@ proc init*(
 ) {.raises: [].} =
   ## Initialize a MixProtocol instance.
   ##
-  ## `coverTraffic` runs as given, whatever the membership. With `coverConf`
-  ## instead, the node builds cover itself and runs it only while the
-  ## membership of `spamProtection` is `Ready`, with R from that membership.
-  ##
   ## A nil `surbStore` gets a default one, which with a `keyRing` purges every
   ## tenth of the SURB lifetime; a supplied store keeps its own purge interval.
   ## Defaulting to nil rather than `SurbStore.new()` keeps the constructor out
@@ -2040,6 +2172,13 @@ proc init*(
   ## rotation interval, so mix keys must come from discovery, not from
   ## configuration or the node's own storage. Without one it uses
   ## `mixNodeInfo.mixPrivKey` and `tagManager`.
+  ##
+  ## With `coverTraffic` every local message and loop packet leaves on a tick of
+  ## its clock. With `coverConf` instead, init builds a clock that follows the
+  ## membership: without a usable one, the node rejects its own sends, forwards
+  ## and SURB replies (see `CoverConf`). A node that forwards traffic must
+  ## configure one of them, and a node that only initiates should not (Mix Cover
+  ## Traffic spec §5.1, §6).
   ##
   ## Mix node public keys should be populated via the nodePool after
   ## initialization using `mixProto.nodePool.add(mixPubInfo)`.
@@ -2064,10 +2203,11 @@ proc init*(
   ## the path.
   ##
   ## Default delay strategy is `ExponentialDelayStrategy` (mean 100 ms for both
-  ## per-hop encoding and the sender pre-send hold). When `spamProtection` is
-  ## enabled the default is `SpamProtectionDelayStrategy` instead (same means,
-  ## 100 ms delay floor) so proof generation time cannot dominate short sampled
-  ## delays and set the send time.
+  ## per-hop encoding and the sender pre-send hold, which `coverTraffic` applies
+  ## to SURB replies only).
+  ## When `spamProtection` is enabled the default is `SpamProtectionDelayStrategy`
+  ## instead (same means, 100 ms delay floor) so proof generation time cannot
+  ## dominate short sampled delays and set the send time.
   ##
   ## A first hop that fails a dial is not the first hop for `hopBackoff`.
   ##
@@ -2120,34 +2260,38 @@ proc init*(
     else:
       DelayStrategy(ExponentialDelayStrategy.new(rng = switch.rng))
 
-  doAssert coverTraffic.isNone() or coverConf.isNone(),
+  doAssert coverTraffic.isNone or coverConf.isNone,
     "Pass either coverTraffic or coverConf"
-  if coverTraffic.isSome:
-    let ct = coverTraffic.get()
-    mixProto.wireCoverTraffic(ct)
-    mixProto.coverTraffic = Opt.some(ct)
+  mixProto.coverTraffic = coverTraffic
   if coverConf.isSome:
     let conf = coverConf.get()
-    doAssert spamProtection.isSome(),
+    doAssert spamProtection.isSome,
       "coverConf needs spam protection; without it, pass coverTraffic"
-    doAssert spamProtection.get().epochDuration > ZeroDuration,
-      "coverConf needs spam protection with a positive epochDuration"
-    doAssert conf.rateFraction > 0.0 and conf.rateFraction <= 1.0,
-      "CoverConf.rateFraction must be in (0, 1]"
-    doAssert conf.precomputeBatchSize >= 0,
-      "CoverConf.precomputeBatchSize must be non-negative"
-  mixProto.cover.conf = coverConf
-  if spamProtection.isSome:
     let sp = spamProtection.get()
-    sp.registerOnEpochChange(
-      proc(epoch: uint64) {.gcsafe, raises: [].} =
-        mixProto.onSpamEpoch(epoch)
+    # `R_node` follows from the membership, so the pool starts from `R_base`.
+    mixProto.coverTraffic = Opt.some(
+      CoverTraffic(
+        PoissonRateCoverTraffic.new(
+          totalSlots = conf.baseSlots,
+          baseSlots = conf.baseSlots,
+          epochDuration = sp.epochDuration,
+          tickMean = conf.tickMean,
+          queueLimit = conf.queueLimit,
+          silentEpochTolerance = conf.silentEpochTolerance,
+          rng = switch.rng,
+        )
+      )
     )
-    sp.registerOnMembershipChange(
-      proc(membership: MixMembership) {.gcsafe, raises: [].} =
-        mixProto.followMembership(membership)
+    mixProto.cover.baseSlots = Opt.some(conf.baseSlots)
+  mixProto.attachCoverTraffic()
+  if coverConf.isSome:
+    spamProtection.get().registerOnMembershipChange(
+      proc(_: MixMembership) {.gcsafe, raises: [].} =
+        # The argument may be out of date: a callback that changes the membership
+        # delivers the newer one first.
+        mixProto.followMembership()
     )
-    mixProto.followMembership(sp.membership())
+    mixProto.followMembership()
 
   let onReplyDialer = proc(
       surb: SURB, message: seq[byte]

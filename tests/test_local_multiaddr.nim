@@ -139,7 +139,7 @@ suite "setLocalMultiAddr":
     # Force intermediates onto a known PathLength-1 subset.
     replacePool(mix, infos[1 .. PathLength - 1].mapIt(it.toMixPubInfo()))
 
-    let built = (await mix.buildCoverPacket()).expect("build cover packet")
+    let built = (await mix.buildLoopPacket()).expect("build loop packet")
     let selfMa = selfMultiAddrFromPath(built.packet, built.firstHopPeerId, infos)
 
     check selfMa == updated

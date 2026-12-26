@@ -77,7 +77,7 @@ proc coverSelects(
     sender: MixProtocol, peerId: PeerId, builds: int
 ): Future[bool] {.async.} =
   for _ in 0 ..< builds:
-    let cover = (await sender.buildCoverPacket(0)).expect("cover packet")
+    let cover = (await sender.buildLoopPacket()).expect("cover packet")
     if cover.firstHopPeerId == peerId:
       return true
   false
@@ -143,7 +143,7 @@ suite "Hop backoff":
     # is out of the pool all of its candidates are backed off.
     discard nodes[0].nodePool.remove(nodes[4].switch.peerInfo.peerId)
     let lowPoolBefore = errorCount("Cover", "LOW_MIX_POOL")
-    let cover = await nodes[0].buildCoverPacket(0)
+    let cover = await nodes[0].buildLoopPacket()
     check:
       cover.isErr
       "Ran out of usable mix nodes" in cover.error
