@@ -252,6 +252,19 @@ const
     ## How long a build keeps the build gate after it ends: one turn of the
     ## event loop, so a tick's proof runs between successive builds (§9.1).
 
+type CoverConf* = object
+  ## Cover traffic that runs while the membership is `Ready` with a rate limit
+  ## (`R_node`) of at least `baseSlots`. `P` is the provider's epoch duration.
+  baseSlots*: int = DefaultRateLimit
+    ## `R_base`, the same on every node; sets the origination share.
+  tickMean*: Duration = ZeroDuration
+    ## `μ_tick`, the same on every node (ZeroDuration = derived).
+  silentEpochTolerance*: float64 = DefaultSilentEpochTolerance
+    ## `ε_silent`, in (0, 0.26), the same on every node.
+  queueLimit*: int = 0
+    ## Originations that may wait for a tick (0 = the mean tick count of one
+    ## epoch).
+
 static:
   doAssert DefaultRateLimit >= PathLength,
     "DefaultRateLimit (" & $DefaultRateLimit & ") must be >= PathLength (" & $PathLength &
@@ -410,14 +423,8 @@ proc new*(
     silentEpochTolerance: float64 = DefaultSilentEpochTolerance,
     rng: Rng,
 ): T {.raises: [].} =
-  ## Parameters:
-  ##   totalSlots: `R_node`
-  ##   baseSlots: `R_base`, the same on every node; sets the origination share
-  ##   epochDuration: `P`
-  ##   tickMean: `μ_tick`, the same on every node (ZeroDuration = derived)
-  ##   queueLimit: originations that may wait for a tick (0 = the mean tick count
-  ##     of one epoch)
-  ##   silentEpochTolerance: `ε_silent`, in (0, 0.26), the same on every node
+  ## `totalSlots` is `R_node` and `epochDuration` is `P`. See `CoverConf` for
+  ## `baseSlots`, `tickMean`, `silentEpochTolerance` and `queueLimit`.
   doAssert totalSlots > 0, "totalSlots (" & $totalSlots & ") must be > 0"
   doAssert baseSlots > 0 and baseSlots <= totalSlots,
     "baseSlots (" & $baseSlots & ") must be in [1, totalSlots] ([1, " & $totalSlots &

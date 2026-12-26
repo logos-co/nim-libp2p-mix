@@ -7,12 +7,14 @@ import std/[importutils, sequtils, tables]
 import chronos, results
 import libp2p/[protocols/protocol, switch, peerid, multiaddress]
 import libp2p_mix
-import
-  libp2p_mix/[mix_protocol, mix_node, cover_traffic, delay_strategy, spam_protection]
+import libp2p_mix/poisson_cover_traffic {.all.}
+import libp2p_mix/[mix_protocol, mix_node, delay_strategy, spam_protection, sphinx]
 import ../tools/[lifecycle, unittest, crypto]
 import ../[utils, spam_protection_impl]
 
 privateAccess(MixProtocol)
+privateAccess(PoissonRateCoverTraffic)
+privateAccess(SlotPool)
 
 const ReplyParams = MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(1'u8))
 
@@ -35,6 +37,40 @@ proc exchange(
   await conn.writeLp(@[value]).wait(5.seconds)
   let reply = await conn.readLp(1024).wait(5.seconds)
   check reply == @[value]
+
+proc newMountedNode(
+    spamProtection = Opt.none(SpamProtection), coverTraffic = Opt.none(CoverTraffic)
+): MixProtocol =
+  ## A mounted node that is not started, with `spamProtection` and
+  ## `coverTraffic`.
+  let info = MixNodeInfo.generateRandom(0, rng())
+  let node = MixProtocol.new(
+    info,
+    createSwitch(info.multiAddr, Opt.some(info.libp2pPrivKey)),
+    spamProtection = spamProtection,
+    delayStrategy = Opt.some(DelayStrategy(NoSamplingDelayStrategy.new(rng()))),
+    coverTraffic = coverTraffic,
+  )
+  node.switch.mount(node)
+  node
+
+proc sendIntoDial(
+    node: MixProtocol, hold: HoldingServer
+): Future[Result[Opt[SurbSession], string]] =
+  ## A send from `node` whose first dial stays open: every pool member has the
+  ## address of `hold`, so the first hop of any path keeps the send in its dial.
+  for member in MixNodeInfo.generateRandomMany(3, rng()):
+    var hop = member.toMixPubInfo()
+    hop.multiAddr = hold.address()
+    node.nodePool.add(hop)
+  let destination = MixNodeInfo.generateRandom(0, rng())
+  node.anonymizeLocalProtocolSend(
+    newAsyncQueue[seq[byte]](),
+    @[1.byte],
+    "/test/1.0.0",
+    MixDestination.init(destination.peerId, destination.multiAddr),
+    0,
+  )
 
 suite "Hop stream cache":
   asyncTeardown:
@@ -155,54 +191,46 @@ suite "Hop stream cache":
       sender.connPool[hopPeerId] != stream
       reader.cancelled()
 
-  asyncTest "protocol stop fails a send that waits on a dial and refunds its slot and proof":
-    # A node that counts the proofs it reclaims, with a slot pool whose epochs
-    # change only when the test says so.
-    let info = MixNodeInfo.generateRandom(0, rng())
+  asyncTest "protocol stop fails a send that waits on a dial and reclaims its proof":
     let spam = newReclaimCountingSpamProtection()
-    let node = MixProtocol.new(
-      info,
-      createSwitch(info.multiAddr, Opt.some(info.libp2pPrivKey)),
-      spamProtection = Opt.some(SpamProtection(spam)),
-      delayStrategy = Opt.some(DelayStrategy(NoSamplingDelayStrategy.new(rng()))),
-    )
-    node.switch.mount(node)
+    let node = newMountedNode(spamProtection = Opt.some(SpamProtection(spam)))
     startAndDeferStop(@[node])
-    # Attached after the start, so no emission loop runs and only the send under
-    # test claims a slot and dials the server. The epoch is set by hand.
-    let cover =
-      ConstantRateCoverTraffic.new(totalSlots = 4, useInternalEpochTimer = false)
-    cover.onEpochChange(1)
-    node.coverTraffic = Opt.some(CoverTraffic(cover))
-
     let hold = HoldingServer.new()
     defer:
       await hold.close()
 
-    # Every pool member has the address of the server, so the first hop of any
-    # path keeps the send in its dial.
-    for member in MixNodeInfo.generateRandomMany(3, rng()):
-      var hop = member.toMixPubInfo()
-      hop.multiAddr = hold.address()
-      node.nodePool.add(hop)
-    let destination = MixNodeInfo.generateRandom(0, rng())
     let errorsBefore = errorCount("Entry", "SEND_FAILED")
-    let sending = node.anonymizeLocalProtocolSend(
-      newAsyncQueue[seq[byte]](),
-      @[1.byte],
-      "/test/1.0.0",
-      MixDestination.init(destination.peerId, destination.multiAddr),
-      0,
-    )
+    let sending = node.sendIntoDial(hold)
     checkUntilTimeout:
       hold.connections.len == 1
-    check cover.slotPool.nonCoverClaimed == 1
 
-    # The packet never left this node, so the send gives its slot and proof back.
+    # A dial that the stop ended is not a failure of the hop, and the packet
+    # never left this node.
     await node.stop()
     let stopped = await sending.wait(2.seconds)
     check:
       stopped.isErr
       errorCount("Entry", "SEND_FAILED") == errorsBefore
-      cover.slotPool.nonCoverClaimed == 0
       spam.reclaimCount == 1
+
+  asyncTest "protocol stop fails a tick send that waits on a dial":
+    let cover = newManualClock(totalSlots = 4 * PathLength, epoch = 1)
+    let node = newMountedNode(coverTraffic = Opt.some(CoverTraffic(cover)))
+    startAndDeferStop(@[node])
+    let hold = HoldingServer.new()
+    defer:
+      await hold.close()
+
+    let sending = node.sendIntoDial(hold)
+    checkUntilTimeout:
+      cover.queue.len == 1
+    await cover.serveTick()
+    checkUntilTimeout:
+      hold.connections.len == 1
+
+    await node.stop()
+    let stopped = await sending.wait(2.seconds)
+    check:
+      stopped.isErr
+      stopped.error == "anonymizeLocalProtocolSend: mix protocol has stopped"
+      cover.slotPool.availableSlots(Tick) == cover.slotPool.originationShare - 1

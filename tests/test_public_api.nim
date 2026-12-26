@@ -26,7 +26,7 @@ static:
   doAssert declared(CoverConf)
 
   doAssert compiles(
-    CoverConf(rateFraction: 0.7, enablePrecomputation: true, precomputeBatchSize: 4)
+    CoverConf(baseSlots: 100, silentEpochTolerance: 0.01, queueLimit: 21)
   )
 
   doAssert compiles do:
