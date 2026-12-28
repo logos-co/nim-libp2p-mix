@@ -18,6 +18,8 @@ const DefaultReplyTimeout = chronos.seconds(30)
   ## Roughly 75x the expected round trip (two delayed hops each way at the
   ## default 100ms mean) and comfortably above the worst case implied by the
   ## exponential delay tail, so it will not fire on a merely slow reply.
+  ## With cover traffic, add up to `queueLimit` ticks of queue wait (Mix Cover
+  ## Traffic spec §5.2).
 
 type MixDialer* = proc(
   msg: sink seq[byte], codec: string, destination: MixDestination
