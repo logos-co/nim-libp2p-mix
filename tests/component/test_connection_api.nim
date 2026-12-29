@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, results
-import libp2p/[switch, builders]
+import libp2p/[protocodec, switch, builders]
 import libp2p_mix
 import libp2p_mix/mix_protocol
 
@@ -23,7 +23,7 @@ suite "Mix Protocol - Connection API":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     defer:
@@ -44,7 +44,7 @@ suite "Mix Protocol - Connection API":
 
     let conn = nodes[0].toConnection(
       destNode.toMixDestination(),
-      "/test/codec",
+      ProtoCodec("/test/codec"),
       MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
     )
 
@@ -63,7 +63,7 @@ suite "Mix Protocol - Connection API":
     let conn = nodes[0]
       .toConnection(
         destNode.toMixDestination(),
-        $nrProto.codec, # no expectReply, connection is write-only
+        nrProto.codec, # no expectReply, connection is write-only
       )
       .expect("could not build connection")
     defer:
@@ -73,7 +73,7 @@ suite "Mix Protocol - Connection API":
       discard await conn.readLp(1024)
 
   asyncTest "close wakes an indefinite pending read":
-    const TestCodec = "/test/close"
+    const TestCodec = ProtoCodec("/test/close")
     let nodes = await setupMixNodes(
       2, destReadBehavior = Opt.some((codec: TestCodec, callback: readLp(1024)))
     )
@@ -98,7 +98,7 @@ suite "Mix Protocol - Connection API":
       discard await readFut.wait(1.seconds)
 
   asyncTest "a write after a close fails":
-    const TestCodec = "/test/close"
+    const TestCodec = ProtoCodec("/test/close")
     let nodes = await setupMixNodes(2)
     startAndDeferStop(nodes)
 
@@ -118,14 +118,14 @@ suite "Mix Protocol - Connection API":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     defer:
       await conn.close()
 
     # Write a message at exactly the maximum allowed size — should succeed
-    let maxMessageSize = getMaxMessageSizeForCodec($nrProto.codec, 0).get()
+    let maxMessageSize = getMaxMessageSizeForCodec(nrProto.codec, 0).get()
     await conn.write(newSeq[byte](maxMessageSize))
 
     # Write a message one byte over the limit — should be rejected

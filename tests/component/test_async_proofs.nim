@@ -3,7 +3,7 @@
 
 import std/strutils
 import chronos, results, metrics
-import libp2p/switch
+import libp2p/[protocodec, switch]
 import libp2p/stream/connection
 import libp2p_mix
 import
@@ -61,7 +61,7 @@ method verifyProofAsync(
   inc sp.verified
   return ok(proof == @[packet[0]])
 
-const ReplyCodec = "/mix/test/reply/1.0.0"
+const ReplyCodec = ProtoCodec("/mix/test/reply/1.0.0")
 
 const ReplyParams = MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(1'u8))
 
@@ -271,7 +271,9 @@ suite "Asynchronous proof provider":
     providers[0].unavailable = false
     providers[0].blocked = true
     let conn = nodes[0]
-      .toConnection(MixDestination.exitNode(infos[4].peerId), "/mix/test/cancel/1.0.0")
+      .toConnection(
+        MixDestination.exitNode(infos[4].peerId), ProtoCodec("/mix/test/cancel/1.0.0")
+      )
       .tryGet()
     defer:
       await conn.close()

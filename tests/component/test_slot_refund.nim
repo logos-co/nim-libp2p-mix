@@ -5,7 +5,10 @@
 
 import chronos, results, sequtils
 import std/[importutils, tables]
-import libp2p/[protocols/protocol, peerid, switch, builders, varint, dialer, multicodec]
+import
+  libp2p/[
+    protocodec, protocols/protocol, peerid, switch, builders, varint, dialer, multicodec
+  ]
 import libp2p_mix
 import libp2p_mix/[exit_connection, mix_node, mix_protocol, multiaddr, serialization]
 import libp2p_mix/cover_traffic
@@ -18,7 +21,7 @@ import ../[utils, spam_protection_impl]
 privateAccess(MixProtocol)
 
 const
-  TestCodec = "/mix/test/slot-refund/1.0.0"
+  TestCodec = ProtoCodec("/mix/test/slot-refund/1.0.0")
   ReplyPayload = @[1.byte, 2, 3]
 
 proc setupCountingNodes(
@@ -64,7 +67,7 @@ proc requestSurb(
     LPProtocol.new(
       codecs = @[TestCodec],
       handler = proc(
-          conn: Connection, proto: string
+          conn: Connection, proto: ProtoCodec
       ) {.async: (raises: [CancelledError]).} =
         try:
           discard await conn.readLp(1024)

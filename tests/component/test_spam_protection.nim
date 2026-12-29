@@ -24,7 +24,7 @@ suite "Mix Protocol - Spam Protection":
     # This reflects real-world deployment where each node independently enforces limits
     let nodes = await setupMixNodes(
       numMixNodes,
-      destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32))),
+      destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32))),
       spamProtectionRateLimit = Opt.some(rateLimitPerNode),
     )
     startAndDeferStop(nodes)
@@ -38,7 +38,7 @@ suite "Mix Protocol - Spam Protection":
       let conn = nodes[0]
         .toConnection(
           destNode.toMixDestination(),
-          $pingProto.codec,
+          pingProto.codec,
           MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
         )
         .expect("could not build connection")
@@ -73,7 +73,7 @@ suite "Mix Protocol - Spam Protection":
     var receivedMsgFut = newSeq[Future[ReceivedMessage]](rateLimit)
     for i in 0 ..< rateLimit:
       let conn = nodes[0]
-        .toConnection(destNode.toMixDestination(), $nrProto.codec)
+        .toConnection(destNode.toMixDestination(), nrProto.codec)
         .expect("could not build connection")
       defer:
         await conn.close()
@@ -85,7 +85,7 @@ suite "Mix Protocol - Spam Protection":
       check testPayload == (await fut).data
 
     # 4th message — should be dropped at intermediate node
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     defer:

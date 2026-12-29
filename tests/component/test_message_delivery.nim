@@ -4,7 +4,9 @@
 {.used.}
 
 import algorithm, chronos, results, stew/byteutils, sequtils, tables
-import libp2p/[protocols/ping, protocols/protocol, peerid, switch, builders, varint]
+import
+  libp2p/
+    [protocodec, protocols/ping, protocols/protocol, peerid, switch, builders, varint]
 import libp2p_mix
 import libp2p_mix/[exit_connection, mix_protocol, serialization]
 import libp2p_mix/cover_traffic
@@ -19,7 +21,7 @@ suite "Mix Protocol - Message Delivery":
 
   asyncTest "expect reply, exit != destination":
     let nodes = await setupMixNodes(
-      10, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
+      10, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
     )
     startAndDeferStop(nodes)
 
@@ -30,7 +32,7 @@ suite "Mix Protocol - Message Delivery":
     let conn = nodes[0]
       .toConnection(
         destNode.toMixDestination(),
-        $pingProto.codec,
+        pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
       .expect("could not build connection")
@@ -48,7 +50,7 @@ suite "Mix Protocol - Message Delivery":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
 
@@ -75,7 +77,7 @@ suite "Mix Protocol - Message Delivery":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     defer:
@@ -107,7 +109,7 @@ suite "Mix Protocol - Message Delivery":
 
     for i in 0 ..< numMessages:
       let conn = nodes[0]
-        .toConnection(destNode.toMixDestination(), $nrProto.codec)
+        .toConnection(destNode.toMixDestination(), nrProto.codec)
         .expect("could not build connection")
 
       await conn.writeLp(@[byte(i)])
@@ -128,7 +130,7 @@ suite "Mix Protocol - Message Delivery":
 
   asyncTest "expect reply, exit == destination":
     let nodes = await setupMixNodes(
-      10, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
+      10, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
     )
 
     let destNode = nodes[^1]
@@ -140,7 +142,7 @@ suite "Mix Protocol - Message Delivery":
     let conn = nodes[0]
       .toConnection(
         MixDestination.exitNode(destNode.switch.peerId),
-        $pingProto.codec,
+        pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
       .expect("could not build connection")
@@ -151,7 +153,7 @@ suite "Mix Protocol - Message Delivery":
     check response != 0.seconds
 
   asyncTest "deferred SURB reply, exit == destination":
-    const codec = "/mix/test/deferred-surb/1.0.0"
+    const codec = ProtoCodec("/mix/test/deferred-surb/1.0.0")
     let nodes = await setupMixNodes(
       10, destReadBehavior = Opt.some((codec: codec, callback: readLp(1024)))
     )
@@ -161,7 +163,7 @@ suite "Mix Protocol - Message Delivery":
       LPProtocol.new(
         codecs = @[codec],
         handler = proc(
-            conn: Connection, proto: string
+            conn: Connection, proto: ProtoCodec
         ) {.async: (raises: [CancelledError]).} =
           try:
             discard await conn.readLp(1024)
@@ -217,7 +219,7 @@ suite "Mix Protocol - Message Delivery":
     let nodes = await setupMixNodes(
       10,
       destReadBehavior =
-        Opt.some((codec: $echoProto.codec, callback: readLp(EchoMaxReadLen))),
+        Opt.some((codec: echoProto.codec, callback: readLp(EchoMaxReadLen))),
     )
 
     let destNode = nodes[^1]
@@ -228,7 +230,7 @@ suite "Mix Protocol - Message Delivery":
     let conn = nodes[0]
       .toConnection(
         destNode.toMixDestination(),
-        $echoProto.codec,
+        echoProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
       .expect("could not build connection")
@@ -251,7 +253,7 @@ suite "Mix Protocol - Message Delivery":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     defer:
@@ -275,7 +277,7 @@ suite "Mix Protocol - Message Delivery":
     let nodes = await setupMixNodes(
       10,
       destReadBehavior =
-        Opt.some((codec: $echoProto.codec, callback: readLp(EchoMaxReadLen))),
+        Opt.some((codec: echoProto.codec, callback: readLp(EchoMaxReadLen))),
     )
     startAndDeferStop(nodes)
 
@@ -289,7 +291,7 @@ suite "Mix Protocol - Message Delivery":
       let conn = node
         .toConnection(
           dest,
-          $echoProto.codec,
+          echoProto.codec,
           MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
         )
         .expect("could not build connection")

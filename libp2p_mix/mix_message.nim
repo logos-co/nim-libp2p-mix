@@ -2,19 +2,20 @@
 # Copyright (c) Status Research & Development GmbH
 
 import chronicles, results
+import libp2p/protocodec
 import stew/[byteutils, leb128]
 
 type MixMessage* = object
   message*: seq[byte]
-  codec*: string
+  codec*: ProtoCodec
 
-proc init*(T: typedesc[MixMessage], message: openArray[byte], codec: string): T =
+proc init*(T: typedesc[MixMessage], message: openArray[byte], codec: ProtoCodec): T =
   return T(message: @message, codec: codec)
 
-proc init*(T: typedesc[MixMessage], message: sink seq[byte], codec: string): T =
+proc init*(T: typedesc[MixMessage], message: sink seq[byte], codec: ProtoCodec): T =
   return T(message: move(message), codec: codec)
 
-proc serializedLen*(codec: string, messageLen: int): int =
+proc serializedLen*(codec: ProtoCodec, messageLen: int): int =
   ## The length of a serialized `MixMessage` with `codec` and a message of
   ## `messageLen` bytes.
   toBytes(codec.len.uint64, Leb128).len + codec.len + messageLen
@@ -25,7 +26,7 @@ proc serialize*(mixMsg: MixMessage): seq[byte] =
 
   var buf = newSeqUninit[byte](serializedLen(mixMsg.codec, mixMsg.message.len))
   buf[0 ..< vbytes.len] = vbytes.toOpenArray()
-  buf[vbytes.len ..< vbytes.len + mixMsg.codec.len] = mixMsg.codec.toBytes()
+  buf[vbytes.len ..< vbytes.len + mixMsg.codec.len] = ($mixMsg.codec).toBytes()
   buf[vbytes.len + mixMsg.codec.len ..< buf.len] = mixMsg.message
   buf
 
@@ -48,7 +49,7 @@ proc deserialize*(
 
   ok(
     T(
-      codec: string.fromBytes(data[varintLen ..< varintLen + codecLen]),
+      codec: ProtoCodec(string.fromBytes(data[varintLen ..< varintLen + codecLen])),
       message: data[varintLen + codecLen ..< data.len],
     )
   )

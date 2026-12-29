@@ -5,7 +5,7 @@
 
 import std/[importutils, sequtils, tables]
 import chronos, results
-import libp2p/[protocols/protocol, switch, peerid, multiaddress]
+import libp2p/[protocodec, protocols/protocol, switch, peerid, multiaddress]
 import libp2p_mix
 import
   libp2p_mix/[mix_protocol, mix_node, cover_traffic, delay_strategy, spam_protection]
@@ -16,10 +16,12 @@ privateAccess(MixProtocol)
 
 const ReplyParams = MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(1'u8))
 
-proc halfOpenHandler(release: AsyncEvent): LegacyLPProtoHandler =
+proc halfOpenHandler(release: AsyncEvent): LPProtoHandler =
   ## Reads each stream to its end but keeps its own side open until `release`
   ## fires.
-  return proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  return proc(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     try:
       await conn.readUntilEnd()
       await release.wait()
@@ -27,7 +29,7 @@ proc halfOpenHandler(release: AsyncEvent): LegacyLPProtoHandler =
       await conn.close()
 
 proc exchange(
-    sender: MixProtocol, destination: MixDestination, codec: string, value: byte
+    sender: MixProtocol, destination: MixDestination, codec: ProtoCodec, value: byte
 ) {.async.} =
   let conn = sender.toConnection(destination, codec, ReplyParams).expect("connection")
   defer:
@@ -43,7 +45,7 @@ suite "Hop stream cache":
   asyncTest "concurrent requests and retries reuse one cached stream per peer":
     let echoProto = EchoProtocol.new()
     let nodes = await setupMixNodes(
-      5, destReadBehavior = Opt.some((codec: $echoProto.codec, callback: readLp(1024)))
+      5, destReadBehavior = Opt.some((codec: echoProto.codec, callback: readLp(1024)))
     )
     nodes[^1].switch.mount(echoProto)
     startAndDeferStop(nodes)
@@ -52,7 +54,7 @@ suite "Hop stream cache":
     for round in 0 .. 1:
       var pending: seq[Future[void]]
       for i in 0 ..< 8:
-        pending.add(exchange(sender, destination, $echoProto.codec, i.byte))
+        pending.add(exchange(sender, destination, echoProto.codec, i.byte))
       await allFutures(pending)
       for request in pending:
         await request
@@ -114,13 +116,13 @@ suite "Hop stream cache":
   asyncTest "protocol stop closes the cached hop streams":
     let echoProto = EchoProtocol.new()
     let nodes = await setupMixNodes(
-      5, destReadBehavior = Opt.some((codec: $echoProto.codec, callback: readLp(1024)))
+      5, destReadBehavior = Opt.some((codec: echoProto.codec, callback: readLp(1024)))
     )
     nodes[^1].switch.mount(echoProto)
     startAndDeferStop(nodes)
     let sender = nodes[0]
 
-    await exchange(sender, nodes[^1].toMixDestination(), $echoProto.codec, 7)
+    await exchange(sender, nodes[^1].toMixDestination(), echoProto.codec, 7)
     check outgoingMixStreams(sender.switch).len > 0
     let readers = toSeq(sender.hopReaders.values)
     check readers.len > 0
@@ -190,7 +192,7 @@ suite "Hop stream cache":
     let sending = node.anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       @[1.byte],
-      "/test/1.0.0",
+      ProtoCodec("/test/1.0.0"),
       MixDestination.init(destination.peerId, destination.multiAddr),
       0,
     )

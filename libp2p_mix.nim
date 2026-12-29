@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 # Copyright (c) Status Research & Development GmbH
 
+import chronos
+import libp2p/[protocodec, stream/connection]
 import
   ./libp2p_mix/[
     mix_protocol, mix_node, entry_connection, exit_layer, spam_protection,
     delay_strategy, pool, key_rotation,
   ]
-import libp2p/stream/connection
-import chronos
 from ./libp2p_mix/serialization import
   SURB, SURBIdentifier, deserializeSurb, serializeSurb
 from ./libp2p_mix/cover_traffic import CoverConf
 from ./libp2p_mix/sphinx import wipe, ReplyCredential, RawSurbReply, identifier
 
+export protocodec
 export toConnection
 export MixProtocolID
 export MixProtocol

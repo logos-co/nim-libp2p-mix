@@ -5,17 +5,17 @@
 
 import std/tables
 import chronos, results
-import libp2p/[builders, switch]
+import libp2p/[protocodec, builders, switch]
 import libp2p/protocols/protocol
 import libp2p/stream/connection
 import libp2p_mix/[exit_layer, exit_connection, multiaddr, serialization]
 import ../tools/unittest
 import ../utils
 
-const SurbHoldCodec = "/mix/test/surb-hold"
+const SurbHoldCodec = ProtoCodec("/mix/test/surb-hold")
 
 proc setupExit(
-    destHandler: LegacyLPProtoHandler, replies: ref int, holdTime = 100.milliseconds
+    destHandler: LPProtoHandler, replies: ref int, holdTime = 100.milliseconds
 ): Future[tuple[exit, dest: Switch, layer: ExitLayer, destHop: Hop]] {.async.} =
   ## An exit with a configurable SURB hold time, and a destination that runs
   ## destHandler for SurbHoldCodec.
@@ -25,7 +25,7 @@ proc setupExit(
   let exit = createSwitch()
   await exit.start()
 
-  let behaviors = newTable[string, DestReadBehavior]()
+  let behaviors = newTable[ProtoCodec, DestReadBehavior]()
   behaviors[SurbHoldCodec] = DestReadBehavior(
     callback: proc(
         conn: Connection
@@ -47,7 +47,7 @@ suite "Exit SURB hold time":
   asyncTest "an exit replies when the destination responds within the hold time":
     let replies = new int
     let (exit, dest, layer, destHop) = await setupExit(
-      proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+      proc(conn: Connection, proto: ProtoCodec) {.async: (raises: [CancelledError]).} =
         try:
           await conn.writeLp(@[3.byte])
         except LPStreamError:
@@ -67,7 +67,7 @@ suite "Exit SURB hold time":
     let replies = new int
     let respond = newAsyncEvent()
     let (exit, dest, layer, destHop) = await setupExit(
-      proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+      proc(conn: Connection, proto: ProtoCodec) {.async: (raises: [CancelledError]).} =
         await respond.wait()
       ,
       replies,
@@ -97,13 +97,13 @@ suite "Exit SURB ownership":
         proc(surb: SURB, message: seq[byte]) {.async: (raises: [CancelledError]).} =
           inc replies
           response = message,
-        newTable[string, DestReadBehavior](),
+        newTable[ProtoCodec, DestReadBehavior](),
       )
       sw.mount(
         LPProtocol.new(
-          codecs = @["/mix/test/surb-ownership"],
+          codecs = @[ProtoCodec("/mix/test/surb-ownership")],
           handler = proc(
-              conn: Connection, proto: string
+              conn: Connection, proto: ProtoCodec
           ) {.async: (raises: [CancelledError]).} =
             if claim:
               check MixExitConnection(conn).takeSURBs().len == 1
@@ -116,7 +116,10 @@ suite "Exit SURB ownership":
         )
       )
       await layer.onMessage(
-        "/mix/test/surb-ownership", @[1.byte], Hop(), @[SURB(key: @[2.byte])]
+        ProtoCodec("/mix/test/surb-ownership"),
+        @[1.byte],
+        Hop(),
+        @[SURB(key: @[2.byte])],
       )
       check replies == (if claim: 0 else: 1)
       if not claim:
@@ -124,7 +127,7 @@ suite "Exit SURB ownership":
       await sw.stop()
 
   asyncTest "handler cancellation propagates":
-    const Codec = "/mix/test/cancellation"
+    const Codec = ProtoCodec("/mix/test/cancellation")
     let
       sw = SwitchBuilder.new().withTcpTransport().withMplex().withNoise().build()
       handlerStarted = newAsyncEvent()
@@ -133,7 +136,7 @@ suite "Exit SURB ownership":
         sw,
         proc(surb: SURB, message: seq[byte]) {.async: (raises: [CancelledError]).} =
           discard,
-        newTable[string, DestReadBehavior](),
+        newTable[ProtoCodec, DestReadBehavior](),
       )
     defer:
       await sw.stop()
@@ -143,7 +146,7 @@ suite "Exit SURB ownership":
       LPProtocol.new(
         codecs = @[Codec],
         handler = proc(
-            conn: Connection, proto: string
+            conn: Connection, proto: ProtoCodec
         ) {.async: (raises: [CancelledError]).} =
           handlerStarted.fire()
           try:
@@ -189,17 +192,21 @@ suite "Exit SURB ownership":
         await noCancel cleanupDone.wait()
         dec pending
 
-    proc handle(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    proc handle(
+        conn: Connection, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       try:
         await conn.write(@[3.byte])
       except LPStreamError:
         check false
 
     let layer =
-      ExitLayer.init(sw, fakeReplyDialer, newTable[string, DestReadBehavior]())
-    sw.mount(LPProtocol.new(codecs = @["/mix/test/reply-cancel"], handler = handle))
+      ExitLayer.init(sw, fakeReplyDialer, newTable[ProtoCodec, DestReadBehavior]())
+    sw.mount(
+      LPProtocol.new(codecs = @[ProtoCodec("/mix/test/reply-cancel")], handler = handle)
+    )
     let replying = layer.onMessage(
-      "/mix/test/reply-cancel",
+      ProtoCodec("/mix/test/reply-cancel"),
       @[1.byte],
       Hop(),
       @[SURB(key: @[2.byte]), SURB(key: @[3.byte]), SURB(key: @[4.byte])],

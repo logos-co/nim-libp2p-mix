@@ -4,7 +4,7 @@
 import chronicles, chronos, metrics, results, std/sequtils, std/tables
 import libp2p/builders
 import libp2p/stream/connection
-import libp2p/varint
+import libp2p/[varint, protocodec]
 import ./[mix_metrics, reply_connection, serialization, multiaddr]
 
 import ./exit_connection
@@ -30,14 +30,14 @@ type DestReadBehavior* = object
 type ExitLayer* = object
   switch: Switch
   onReplyDialer: OnReplyDialer
-  destReadBehaviors: TableRef[string, DestReadBehavior]
+  destReadBehaviors: TableRef[ProtoCodec, DestReadBehavior]
   surbHoldTime: Opt[Duration]
 
 proc init*(
     T: typedesc[ExitLayer],
     switch: Switch,
     onReplyDialer: OnReplyDialer,
-    destReadBehaviors: TableRef[string, DestReadBehavior],
+    destReadBehaviors: TableRef[ProtoCodec, DestReadBehavior],
     surbHoldTime: Opt[Duration] = Opt.none(Duration),
 ): T =
   ## surbHoldTime bounds how long received SURBs are held before the reply is
@@ -85,7 +85,7 @@ proc reply(
     mix_messages_error.inc(labelValues = ["ExitLayer", "REPLY_FAILED"])
 
 proc runHandler(
-    self: ExitLayer, codec: string, message: seq[byte], surbs: seq[SURB]
+    self: ExitLayer, codec: ProtoCodec, message: seq[byte], surbs: seq[SURB]
 ) {.async: (raises: [CancelledError]).} =
   let receivedAt = Moment.now()
   let exitConn = MixExitConnection.new(message, surbs)
@@ -114,7 +114,7 @@ proc runHandler(
 
 proc fwdRequest(
     self: ExitLayer,
-    codec: string,
+    codec: ProtoCodec,
     message: sink seq[byte],
     destination: Hop,
     surbs: seq[SURB],
@@ -187,7 +187,7 @@ proc fwdRequest(
 
 proc onMessage*(
     self: ExitLayer,
-    codec: string,
+    codec: ProtoCodec,
     message: seq[byte],
     destination: Hop,
     surbs: seq[SURB],

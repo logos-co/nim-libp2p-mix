@@ -5,7 +5,7 @@
 
 import chronos, results
 import std/sequtils
-import libp2p/[builders, switch, multiaddress, peerid]
+import libp2p/[protocodec, builders, switch, multiaddress, peerid]
 import libp2p/crypto/[crypto, secp]
 import libp2p/protocols/protocol
 import libp2p/stream/connection
@@ -42,9 +42,9 @@ proc makeSwitch(info: MixNodeInfo, rng: Rng): Switch =
 
 proc receiver(counter: Counter): LPProtocol =
   LPProtocol.new(
-    codecs = @["/mix/test/roles/1.0.0"],
+    codecs = @[ProtoCodec("/mix/test/roles/1.0.0")],
     handler = proc(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         let payload = await conn.readLp(1024)
@@ -58,7 +58,7 @@ proc receiver(counter: Counter): LPProtocol =
   )
 
 proc send(proto: MixProtocol, dest: MixDestination): Future[bool] {.async.} =
-  let conn = proto.toConnection(dest, "/mix/test/roles/1.0.0").tryGet()
+  let conn = proto.toConnection(dest, ProtoCodec("/mix/test/roles/1.0.0")).tryGet()
   defer:
     await conn.close()
   try:

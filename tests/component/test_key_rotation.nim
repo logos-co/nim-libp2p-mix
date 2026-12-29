@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, results, sequtils
-import libp2p/[protocols/ping, switch]
+import libp2p/[protocodec, protocols/ping, switch]
 import libp2p_mix
 import libp2p_mix/[curve25519, delay_strategy, key_rotation, mix_protocol, surb_store]
 
@@ -13,7 +13,7 @@ import ../utils
 
 proc setupKeyRotationNodes(
     numNodes: int,
-    destReadBehavior = Opt.none(tuple[codec: string, callback: DestReadBehavior]),
+    destReadBehavior = Opt.none(tuple[codec: ProtoCodec, callback: DestReadBehavior]),
     config = KeyRotationConfig.init().expect("default config"),
     senderSurbStore: SurbStore = nil,
 ): tuple[nodes: seq[MixProtocol], rings: seq[MixKeyRing], infos: seq[MixPubInfo]] =
@@ -124,7 +124,7 @@ suite "Mix Protocol - Key Rotation":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     let data = @[1.byte, 2, 3, 4, 5]
@@ -136,7 +136,7 @@ suite "Mix Protocol - Key Rotation":
 
   asyncTest "a reply returns through a SURB to a rotating sender":
     let (nodes, _, _) = setupKeyRotationNodes(
-      10, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
+      10, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
     )
     startAndDeferStop(nodes)
 
@@ -147,7 +147,7 @@ suite "Mix Protocol - Key Rotation":
     let conn = nodes[0]
       .toConnection(
         destNode.toMixDestination(),
-        $pingProto.codec,
+        pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
       .expect("could not build connection")
@@ -172,7 +172,7 @@ suite "Mix Protocol - Key Rotation":
       rings.allRotated(first)
     nodes.obtainAgain(infos)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     let data = @[1.byte, 2, 3, 4, 5]
@@ -197,7 +197,7 @@ suite "Mix Protocol - Key Rotation":
       firstKeys.allIt(it.isDestroyed)
     nodes.obtainAgain(infos)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     await conn.writeLp(@[1.byte, 2, 3, 4, 5])
@@ -218,7 +218,7 @@ suite "Mix Protocol - Key Rotation":
     checkUntilTimeout:
       nodes[0].nodePool.len == 0
 
-    let stale = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let stale = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     expect LPStreamError:
@@ -226,7 +226,7 @@ suite "Mix Protocol - Key Rotation":
     await stale.close()
 
     nodes.obtainAgain(infos)
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
         "could not build connection"
       )
     let data = @[1.byte, 2, 3, 4, 5]
@@ -246,7 +246,7 @@ suite "Mix Protocol - Key Rotation":
     let beforeSetup = Moment.now()
     let (nodes, _, _) = setupKeyRotationNodes(
       10,
-      destReadBehavior = Opt.some((codec: $nrProto.codec, callback: readLp(1024))),
+      destReadBehavior = Opt.some((codec: nrProto.codec, callback: readLp(1024))),
       config = config,
       senderSurbStore = store,
     )
@@ -256,7 +256,7 @@ suite "Mix Protocol - Key Rotation":
     let conn = nodes[0]
       .toConnection(
         destNode.toMixDestination(),
-        $nrProto.codec,
+        nrProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
       .expect("could not build connection")

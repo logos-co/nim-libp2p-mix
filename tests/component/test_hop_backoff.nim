@@ -5,7 +5,7 @@
 
 import std/[sequtils, strutils]
 import chronos, results
-import libp2p/[switch, peerstore, multiaddress]
+import libp2p/[protocodec, switch, peerstore, multiaddress]
 import libp2p_mix
 import
   libp2p_mix/
@@ -14,7 +14,7 @@ import ../tools/[lifecycle, unittest, crypto]
 import ../utils
 
 const
-  TestCodec = "/mix/test/hop-backoff/1.0.0"
+  TestCodec = ProtoCodec("/mix/test/hop-backoff/1.0.0")
   DialFailed = "Failed to dial to next hop"
   RedialFailed = "Failed to redial next hop"
   OtherAddressDial = "a dial of other addresses failed"
