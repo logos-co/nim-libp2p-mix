@@ -15,7 +15,7 @@ import ../utils
 const SurbHoldCodec = "/mix/test/surb-hold"
 
 proc setupExit(
-    destHandler: LPProtoHandler, replies: ref int, holdTime = 100.milliseconds
+    destHandler: LegacyLPProtoHandler, replies: ref int, holdTime = 100.milliseconds
 ): Future[tuple[exit, dest: Switch, layer: ExitLayer, destHop: Hop]] {.async.} =
   ## An exit with a configurable SURB hold time, and a destination that runs
   ## destHandler for SurbHoldCodec.

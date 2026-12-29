@@ -52,7 +52,7 @@ suite "Mix Protocol - Security":
     defer:
       await stopNodes(nodes)
 
-    let conn = nodes[1].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
+    let conn = nodes[1].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
         "could not build connection"
       )
 

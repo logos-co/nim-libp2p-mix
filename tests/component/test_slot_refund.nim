@@ -5,7 +5,7 @@
 
 import chronos, results, sequtils
 import std/[importutils, tables]
-import libp2p/[protocols/protocol, peerid, switch, builders, varint, dialer]
+import libp2p/[protocols/protocol, peerid, switch, builders, varint, dialer, multicodec]
 import libp2p_mix
 import libp2p_mix/[exit_connection, mix_node, mix_protocol, multiaddr, serialization]
 import libp2p_mix/cover_traffic
@@ -310,7 +310,7 @@ method dial(
     self: FailingDialer,
     peerId: PeerId,
     addrs: seq[MultiAddress],
-    protos: seq[string],
+    protos: seq[ProtoCodec],
     forceDial = false,
 ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
   let stream = FailingStream(peerId: peerId, dir: Direction.Out)

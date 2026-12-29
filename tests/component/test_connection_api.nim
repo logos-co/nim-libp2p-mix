@@ -23,7 +23,7 @@ suite "Mix Protocol - Connection API":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
         "could not build connection"
       )
     defer:
@@ -63,7 +63,7 @@ suite "Mix Protocol - Connection API":
     let conn = nodes[0]
       .toConnection(
         destNode.toMixDestination(),
-        nrProto.codec, # no expectReply, connection is write-only
+        $nrProto.codec, # no expectReply, connection is write-only
       )
       .expect("could not build connection")
     defer:
@@ -118,14 +118,14 @@ suite "Mix Protocol - Connection API":
     defer:
       await stopDestNode(destNode)
 
-    let conn = nodes[0].toConnection(destNode.toMixDestination(), nrProto.codec).expect(
+    let conn = nodes[0].toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
         "could not build connection"
       )
     defer:
       await conn.close()
 
     # Write a message at exactly the maximum allowed size — should succeed
-    let maxMessageSize = getMaxMessageSizeForCodec(nrProto.codec, 0).get()
+    let maxMessageSize = getMaxMessageSizeForCodec($nrProto.codec, 0).get()
     await conn.write(newSeq[byte](maxMessageSize))
 
     # Write a message one byte over the limit — should be rejected

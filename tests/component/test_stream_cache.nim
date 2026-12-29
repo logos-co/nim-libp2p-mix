@@ -16,7 +16,7 @@ privateAccess(MixProtocol)
 
 const ReplyParams = MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(1'u8))
 
-proc halfOpenHandler(release: AsyncEvent): LPProtoHandler =
+proc halfOpenHandler(release: AsyncEvent): LegacyLPProtoHandler =
   ## Reads each stream to its end but keeps its own side open until `release`
   ## fires.
   return proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
@@ -43,7 +43,7 @@ suite "Hop stream cache":
   asyncTest "concurrent requests and retries reuse one cached stream per peer":
     let echoProto = EchoProtocol.new()
     let nodes = await setupMixNodes(
-      5, destReadBehavior = Opt.some((codec: echoProto.codec, callback: readLp(1024)))
+      5, destReadBehavior = Opt.some((codec: $echoProto.codec, callback: readLp(1024)))
     )
     nodes[^1].switch.mount(echoProto)
     startAndDeferStop(nodes)
@@ -52,7 +52,7 @@ suite "Hop stream cache":
     for round in 0 .. 1:
       var pending: seq[Future[void]]
       for i in 0 ..< 8:
-        pending.add(exchange(sender, destination, echoProto.codec, i.byte))
+        pending.add(exchange(sender, destination, $echoProto.codec, i.byte))
       await allFutures(pending)
       for request in pending:
         await request
@@ -114,13 +114,13 @@ suite "Hop stream cache":
   asyncTest "protocol stop closes the cached hop streams":
     let echoProto = EchoProtocol.new()
     let nodes = await setupMixNodes(
-      5, destReadBehavior = Opt.some((codec: echoProto.codec, callback: readLp(1024)))
+      5, destReadBehavior = Opt.some((codec: $echoProto.codec, callback: readLp(1024)))
     )
     nodes[^1].switch.mount(echoProto)
     startAndDeferStop(nodes)
     let sender = nodes[0]
 
-    await exchange(sender, nodes[^1].toMixDestination(), echoProto.codec, 7)
+    await exchange(sender, nodes[^1].toMixDestination(), $echoProto.codec, 7)
     check outgoingMixStreams(sender.switch).len > 0
     let readers = toSeq(sender.hopReaders.values)
     check readers.len > 0

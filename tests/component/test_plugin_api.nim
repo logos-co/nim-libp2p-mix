@@ -43,7 +43,7 @@ suite "Mix Protocol - Plug-in API":
     ): Future[void] {.async: (raises: [CancelledError]).} =
       await deliveries.put(delivery)
 
-    destination.registerMixDeliveryHandler(fallbackProto.codec, handler).expect(
+    destination.registerMixDeliveryHandler($fallbackProto.codec, handler).expect(
       "could not register Mix delivery handler"
     )
 
@@ -52,13 +52,13 @@ suite "Mix Protocol - Plug-in API":
     let pluginPayload = @[1.byte, 2, 3]
     (
       await sender.send(
-        MixDestination.exitNode(destinationId), fallbackProto.codec, pluginPayload
+        MixDestination.exitNode(destinationId), $fallbackProto.codec, pluginPayload
       )
     ).expect("could not send plug-in payload")
 
     let delivery = await deliveries.get().wait(2.seconds)
     check:
-      delivery.service == fallbackProto.codec
+      delivery.service == $fallbackProto.codec
       delivery.payload == pluginPayload
 
     # A provider learned outside relay discovery can be the exit node without
@@ -67,7 +67,7 @@ suite "Mix Protocol - Plug-in API":
     let destinationInfo = destination.localMixPubInfo().expect("local mix info")
     discard sender.nodePool.remove(destinationId)
     let explicitPayload = @[9.byte, 8, 7]
-    (await sender.send(destinationInfo, fallbackProto.codec, explicitPayload)).expect(
+    (await sender.send(destinationInfo, $fallbackProto.codec, explicitPayload)).expect(
       "could not send to explicit destination"
     )
     check (await deliveries.get().wait(2.seconds)).payload == explicitPayload
@@ -75,28 +75,28 @@ suite "Mix Protocol - Plug-in API":
 
     # Raw service messages have no legacy SURB-count prefix. Exercise the
     # extra byte as well as rejection beyond the actual message capacity.
-    let rawCapacity = getMaxServicePayloadSize(fallbackProto.codec).get()
+    let rawCapacity = getMaxServicePayloadSize($fallbackProto.codec).get()
     let fullPayload = newSeq[byte](rawCapacity)
-    (await sender.send(destinationInfo, fallbackProto.codec, fullPayload)).expect(
+    (await sender.send(destinationInfo, $fallbackProto.codec, fullPayload)).expect(
       "could not send a full-capacity service payload"
     )
     check (await deliveries.get().wait(2.seconds)).payload == fullPayload
     check (
       await sender.send(
-        destinationInfo, fallbackProto.codec, newSeq[byte](rawCapacity + 1)
+        destinationInfo, $fallbackProto.codec, newSeq[byte](rawCapacity + 1)
       )
     ).isErr
     var unusableDestination = destinationInfo
     unusableDestination.multiAddr = MultiAddress.init("/ip4/127.0.0.1/tcp/0").get()
-    check (await sender.send(unusableDestination, fallbackProto.codec, @[1.byte])).isErr
+    check (await sender.send(unusableDestination, $fallbackProto.codec, @[1.byte])).isErr
     check sender.nodePool.get(destinationId).isNone
     sender.nodePool.add(destinationInfo)
 
-    destination.unregisterMixDeliveryHandler(fallbackProto.codec)
+    destination.unregisterMixDeliveryHandler($fallbackProto.codec)
 
     let legacyPayload = @[4.byte, 5, 6]
     let conn = sender
-      .toConnection(MixDestination.exitNode(destinationId), fallbackProto.codec)
+      .toConnection(MixDestination.exitNode(destinationId), $fallbackProto.codec)
       .expect("could not build legacy connection")
     await conn.writeLp(legacyPayload)
     await conn.close()
@@ -142,7 +142,7 @@ suite "Mix Protocol - Plug-in API":
 
   asyncTest "unhandled raw SURB reply falls back to embedded connection":
     let nodes = await setupMixNodes(
-      5, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
+      5, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
     )
     let sender = nodes[0]
     let destination = nodes[^1]
@@ -165,7 +165,7 @@ suite "Mix Protocol - Plug-in API":
     let conn = sender
       .toConnection(
         MixDestination.exitNode(destination.switch.peerId),
-        pingProto.codec,
+        $pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
       .expect("could not build legacy connection")

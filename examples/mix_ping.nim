@@ -53,7 +53,7 @@ proc mixPingSimulation() {.async: (raises: [Exception]).} =
     proto.nodePool.add(mixNodeInfos.includeAllExcept(nodeInfo))
 
     # Register how to read ping responses (32 bytes exactly)
-    proto.registerDestReadBehavior(PingCodec, readExactly(32))
+    proto.registerDestReadBehavior($PingCodec, readExactly(32))
     switch.mount(proto)
 
     switches.add(switch)
@@ -84,7 +84,7 @@ proc mixPingSimulation() {.async: (raises: [Exception]).} =
   let conn = mixProtos[senderIndex]
     .toConnection(
       MixDestination.init(destNode.peerId, destNode.peerAddrs[0]),
-      PingCodec,
+      $PingCodec,
       MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
     )
     .expect("could not build connection")

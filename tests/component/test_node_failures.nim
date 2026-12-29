@@ -114,7 +114,7 @@ suite "Mix Protocol - Node Failures":
     ## Both replies arrive at the sender's mix layer,
     ## but only one is delivered to the application.
     let (nodes, mock) = await setupMixNodesWithMock(
-      10, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
+      10, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
     )
 
     let (destNode, pingProto) = await setupDestNode(Ping.new(rng = rng()))
@@ -127,7 +127,7 @@ suite "Mix Protocol - Node Failures":
     let conn = mock
       .toConnection(
         destNode.toMixDestination(),
-        pingProto.codec,
+        $pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(2))),
       )
       .expect("could not build connection")
@@ -152,7 +152,7 @@ suite "Mix Protocol - Node Failures":
 
   asyncTest "native send queue receives one response per SURB":
     let (nodes, mock) = await setupMixNodesWithMock(
-      10, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
+      10, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
     )
     let (destNode, pingProto) = await setupDestNode(Ping.new(rng = rng()))
     await startNodes(nodes)
@@ -163,7 +163,7 @@ suite "Mix Protocol - Node Failures":
     let incoming = newAsyncQueue[seq[byte]]()
     let payload = newSeqWith(32, byte(42))
     let sent = await mock.anonymizeLocalProtocolSend(
-      incoming, payload, pingProto.codec, destNode.toMixDestination(), byte(2)
+      incoming, payload, $pingProto.codec, destNode.toMixDestination(), byte(2)
     )
     check sent.isOk()
     check (await incoming.get().wait(10.seconds)) == payload
@@ -174,7 +174,7 @@ suite "Mix Protocol - Node Failures":
     ## Exit node gets DialFailedError and must not fabricate an empty SURB reply.
     let (nodes, mock) = await setupMixNodesWithMock(
       10,
-      destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32))),
+      destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32))),
       delayStrategy = Opt.some(DelayStrategy(FixedDelayStrategy(delay: 0))),
     )
 
@@ -188,7 +188,7 @@ suite "Mix Protocol - Node Failures":
     let conn = mock
       .toConnection(
         MixDestination.init(destPeerId, destAddr),
-        pingProto.codec,
+        $pingProto.codec,
         MixParameters(
           expectReply: Opt.some(true),
           numSurbs: Opt.some(byte(1)),
@@ -303,7 +303,7 @@ suite "Mix Protocol - Node Failures":
     ## credentials were already registered. No reply can ever release them,
     ## so the send path must.
     let nodes = await setupMixNodes(
-      10, destReadBehavior = Opt.some((codec: PingCodec, callback: readExactly(32)))
+      10, destReadBehavior = Opt.some((codec: $PingCodec, callback: readExactly(32)))
     )
 
     let (destNode, pingProto) = await setupDestNode(Ping.new(rng = rng()))
@@ -324,7 +324,7 @@ suite "Mix Protocol - Node Failures":
     let conn = sender
       .toConnection(
         destNode.toMixDestination(),
-        pingProto.codec,
+        $pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(4))),
       )
       .expect("could not build connection")
@@ -353,7 +353,7 @@ suite "Mix Protocol - Node Failures":
 
     let sender = nodes[0]
 
-    let conn = sender.toConnection(destNode.toMixDestination(), nrProto.codec).expect(
+    let conn = sender.toConnection(destNode.toMixDestination(), $nrProto.codec).expect(
         "could not build connection"
       )
     defer:
@@ -388,7 +388,7 @@ suite "Mix Protocol - Node Failures":
     let testPayload = "test message".toBytes()
     for _ in 0 ..< 20:
       let conn = sender
-        .toConnection(destination.toMixDestination(), nrProto.codec)
+        .toConnection(destination.toMixDestination(), $nrProto.codec)
         .expect("could not build connection")
       await conn.writeLp(testPayload)
       discard await nrProto.receivedMessages.get().wait(5.seconds)
@@ -401,7 +401,7 @@ suite "Mix Protocol - Node Failures":
     ## failed build fails the send.
     let nrProto = NoReplyProtocol.new()
     let nodes = await setupMixNodes(
-      5, destReadBehavior = Opt.some((codec: nrProto.codec, callback: readLp(1024)))
+      5, destReadBehavior = Opt.some((codec: $nrProto.codec, callback: readLp(1024)))
     )
     let sender = nodes[0]
     let destination = nodes[1]
@@ -415,7 +415,7 @@ suite "Mix Protocol - Node Failures":
       let conn = sender
         .toConnection(
           destination.toMixDestination(),
-          nrProto.codec,
+          $nrProto.codec,
           MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
         )
         .expect("could not build connection")
@@ -590,7 +590,7 @@ suite "Mix Protocol - Node Failures":
       sender.nodePool.len == 4
       sender.nodePool.peerIds().allIt(sender.nodePool.get(it).isNone)
 
-    let conn = sender.toConnection(nodes[1].toMixDestination(), nrProto.codec).expect(
+    let conn = sender.toConnection(nodes[1].toMixDestination(), $nrProto.codec).expect(
         "could not build connection"
       )
     defer:
@@ -610,7 +610,7 @@ suite "Mix Protocol - Node Failures":
     startAndDeferStop(nodes)
 
     let conn = nodes[0]
-      .toConnection(MixDestination.exitNode(nodes[1].switch.peerId), nrProto.codec)
+      .toConnection(MixDestination.exitNode(nodes[1].switch.peerId), $nrProto.codec)
       .expect("could not build connection")
     defer:
       await conn.close()
