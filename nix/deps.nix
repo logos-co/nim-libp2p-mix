@@ -54,8 +54,8 @@
 
   libp2p = pkgs.fetchgit {
     url = "https://github.com/vacp2p/nim-libp2p";
-    rev = "ab8e5e613b2d6c70287a8333e891c8529ed90740";
-    sha256 = "0wd1miifd3nb6ymh1lzaw3g7iaasn91hzp2nrzcwpnfkpwzdcc97";
+    rev = "b6aa3b0aff3bb9642b3b7334d36fc5f1ff7ebf24";
+    sha256 = "1gksh6d1hd9b6a156xpda9spc4cqfxnp3ds1w0x870ivscn9y4mm";
     fetchSubmodules = true;
   };
 
