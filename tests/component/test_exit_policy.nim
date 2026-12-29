@@ -5,7 +5,7 @@
 
 import chronos, results
 import std/sequtils
-import libp2p/[builders, switch, multiaddress, peerid]
+import libp2p/[protocodec, builders, switch, multiaddress, peerid]
 import libp2p/crypto/[crypto, secp]
 import libp2p/protocols/protocol
 import libp2p/stream/connection
@@ -42,9 +42,9 @@ proc makeSwitch(info: MixNodeInfo, rng: Rng): Switch =
 
 proc receiver(counter: Counter): LPProtocol =
   LPProtocol.new(
-    codecs = @["/mix/test/roles/1.0.0"],
+    codecs = @[ProtoCodec("/mix/test/roles/1.0.0")],
     handler = proc(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         let payload = await conn.readLp(1024)
@@ -58,7 +58,7 @@ proc receiver(counter: Counter): LPProtocol =
   )
 
 proc send(proto: MixProtocol, dest: MixDestination): Future[bool] {.async.} =
-  let conn = proto.toConnection(dest, "/mix/test/roles/1.0.0").tryGet()
+  let conn = proto.toConnection(dest, ProtoCodec("/mix/test/roles/1.0.0")).tryGet()
   defer:
     await conn.close()
   try:
@@ -97,7 +97,7 @@ proc defaultExitDelivery() {.async.} =
   await switches.mapIt(it.start()).allFutures()
   await dest.start()
   for i in 0 ..< infos.len:
-    infos[i].multiAddr = switches[i].peerInfo.addrs[0]
+    infos[i].multiAddr = switches[i].peerAddrs[0]
     protos[i].setLocalMultiAddr(infos[i].multiAddr).expect("bound address")
   for i in 0 ..< infos.len:
     for j in 0 ..< infos.len:
@@ -106,8 +106,7 @@ proc defaultExitDelivery() {.async.} =
       protos[i].nodePool.add(infos[j].toMixPubInfo())
 
   let localDest = MixDestination.exitNode(infos[4].peerId)
-  let externalDest =
-    MixDestination.forwardToAddr(dest.peerInfo.peerId, dest.peerInfo.addrs[0])
+  let externalDest = MixDestination.forwardToAddr(dest.peerId, dest.peerAddrs[0])
   doAssert await send(protos[0], localDest)
   doAssert await send(protos[0], externalDest)
   checkUntilTimeout:

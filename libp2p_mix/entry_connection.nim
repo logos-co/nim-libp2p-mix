@@ -2,7 +2,7 @@
 # Copyright (c) Status Research & Development GmbH
 
 import hashes, chronos, results, chronicles, metrics
-import libp2p/stream/connection
+import libp2p/[protocodec, stream/connection]
 import libp2p/varint
 import ./[mix_protocol, mix_metrics, surb_store]
 from padding import DataSize
@@ -20,7 +20,7 @@ const DefaultReplyTimeout = chronos.seconds(30)
   ## exponential delay tail, so it will not fire on a merely slow reply.
 
 type MixDialer* = proc(
-  msg: sink seq[byte], codec: string, destination: MixDestination
+  msg: sink seq[byte], codec: ProtoCodec, destination: MixDestination
 ): Future[void] {.async: (raises: [CancelledError, LPStreamError]).}
 
 type MixParameters* = object
@@ -32,7 +32,7 @@ type MixParameters* = object
 
 type MixEntryConnection* = ref object of Connection
   destination: MixDestination
-  codec: string
+  codec: ProtoCodec
   mixDialer: MixDialer
   params: MixParameters
   incoming: AsyncQueue[seq[byte]]
@@ -169,7 +169,7 @@ proc new*(
     T: typedesc[MixEntryConnection],
     srcMix: MixProtocol,
     destination: MixDestination,
-    codec: string,
+    codec: ProtoCodec,
     params: MixParameters,
 ): T {.raises: [].} =
   let expectReply = params.expectReply.get(false)
@@ -194,7 +194,7 @@ proc new*(
     instance.incomingFut = checkForIncoming()
 
   instance.mixDialer = proc(
-      msg: sink seq[byte], codec: string, dest: MixDestination
+      msg: sink seq[byte], codec: ProtoCodec, dest: MixDestination
   ): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
     let session = (
       await srcMix.anonymizeLocalProtocolSend(
@@ -212,7 +212,7 @@ proc new*(
 proc toConnection*(
     srcMix: MixProtocol,
     destination: MixDestination,
-    codec: string,
+    codec: ProtoCodec,
     params: MixParameters = MixParameters(),
 ): Result[Connection, string] {.gcsafe, raises: [].} =
   ## Create a stream to send and optionally receive responses.

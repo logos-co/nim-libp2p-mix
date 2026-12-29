@@ -5,7 +5,10 @@
 
 import chronos, results, sequtils
 import std/[importutils, tables]
-import libp2p/[protocols/protocol, peerid, switch, builders, varint, dialer]
+import
+  libp2p/[
+    protocodec, protocols/protocol, peerid, switch, builders, varint, dialer, multicodec
+  ]
 import libp2p_mix
 import libp2p_mix/[exit_connection, mix_node, mix_protocol, multiaddr, serialization]
 import libp2p_mix/cover_traffic
@@ -18,7 +21,7 @@ import ../[utils, spam_protection_impl]
 privateAccess(MixProtocol)
 
 const
-  TestCodec = "/mix/test/slot-refund/1.0.0"
+  TestCodec = ProtoCodec("/mix/test/slot-refund/1.0.0")
   ReplyPayload = @[1.byte, 2, 3]
 
 proc setupCountingNodes(
@@ -52,7 +55,7 @@ proc attachCover(node: MixProtocol): ConstantRateCoverTraffic =
 
 proc firstHop(nodes: seq[MixProtocol], surb: SURB): MixProtocol =
   let (peerId, _) = surb.hop.get().bytesToMultiAddr().expect("valid SURB hop")
-  nodes.filterIt(it.switch.peerInfo.peerId == peerId)[0]
+  nodes.filterIt(it.switch.peerId == peerId)[0]
 
 proc requestSurb(
     nodes: seq[MixProtocol]
@@ -64,7 +67,7 @@ proc requestSurb(
     LPProtocol.new(
       codecs = @[TestCodec],
       handler = proc(
-          conn: Connection, proto: string
+          conn: Connection, proto: ProtoCodec
       ) {.async: (raises: [CancelledError]).} =
         try:
           discard await conn.readLp(1024)
@@ -78,7 +81,7 @@ proc requestSurb(
 
   let conn = nodes[0]
     .toConnection(
-      MixDestination.exitNode(nodes[^1].switch.peerInfo.peerId),
+      MixDestination.exitNode(nodes[^1].switch.peerId),
       TestCodec,
       MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
     )
@@ -151,7 +154,7 @@ proc sendToExit(nodes: seq[MixProtocol]) {.async.} =
     newAsyncQueue[seq[byte]](),
     @[1.byte],
     TestCodec,
-    MixDestination.exitNode(nodes[4].switch.peerInfo.peerId),
+    MixDestination.exitNode(nodes[4].switch.peerId),
     0,
   )
   check res.isOk
@@ -183,7 +186,7 @@ suite "Slot refund - forward":
 
     # Establish every possible second hop's cached stream directly. Random
     # warm-up messages can still be in flight when accounting is enabled.
-    let exitPeer = nodes[4].switch.peerInfo.peerId
+    let exitPeer = nodes[4].switch.peerId
     var readers: seq[Future[void]]
     for node in nodes[1 .. 3]:
       let conn = await node.switch.dial(
@@ -310,7 +313,7 @@ method dial(
     self: FailingDialer,
     peerId: PeerId,
     addrs: seq[MultiAddress],
-    protos: seq[string],
+    protos: seq[ProtoCodec],
     forceDial = false,
 ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
   let stream = FailingStream(peerId: peerId, dir: Direction.Out)
@@ -369,7 +372,7 @@ proc setupNodes(
   (nodes, providers, delays)
 
 proc peerId(node: MixProtocol): PeerId =
-  node.switch.peerInfo.peerId
+  node.switch.peerId
 
 proc sendToLast(nodes: seq[MixProtocol]): Future[Result[Opt[SurbSession], string]] =
   ## A send from the first node to the last, over the three middle nodes in
@@ -384,7 +387,7 @@ proc breakCachedStreams(nodes, hops: seq[MixProtocol]) {.async.} =
   for node in nodes:
     for hop in hops.filterIt(it != node):
       let sent =
-        await node.sendCoverPacket(hop.peerId, hop.switch.peerInfo.addrs[0], @[1.byte])
+        await node.sendCoverPacket(hop.peerId, hop.switch.peerAddrs[0], @[1.byte])
       check sent.isOk
   for node in nodes:
     for hop in hops.filterIt(it != node):
@@ -401,8 +404,7 @@ proc failWrites(node: MixProtocol) =
   ## after the first failure, and the write to that stream fails too.
   let switch = node.switch
   switch.dialer = FailingDialer.new(
-    switch.peerInfo.peerId, switch.connManager, switch.peerStore, switch.transports,
-    switch.ms,
+    switch.peerId, switch.connManager, switch.peerStore, switch.transports, switch.ms
   )
 
 proc redirectForwards(nodes: seq[MixProtocol], server: HoldingServer) {.async.} =
@@ -410,7 +412,7 @@ proc redirectForwards(nodes: seq[MixProtocol], server: HoldingServer) {.async.} 
   ## sender reaches its first hop over an open connection, and its packet gives
   ## the address of `server` for the other hops.
   for hop in nodes[1 .. 3]:
-    await nodes[0].switch.connect(hop.peerId, hop.switch.peerInfo.addrs)
+    await nodes[0].switch.connect(hop.peerId, hop.switch.peerAddrs)
   nodes[0].redirectHops(nodes[1 .. 3], server)
 
 suite "Slot refund - packet stages":
@@ -632,7 +634,7 @@ suite "Slot refund - packet stages":
   asyncTest "reply cancelled in wait refunds slot and reclaims proof":
     let (nodes, spam, delays) = setupNodes(5)
     startAndDeferStop(nodes)
-    let exitPeerId = nodes[^1].switch.peerInfo.peerId
+    let exitPeerId = nodes[^1].switch.peerId
     let surb = nodes[0]
       .buildSurb(rng().generate(SURBIdentifier), exitPeerId, exitPeerId)
       .expect("SURB").surb

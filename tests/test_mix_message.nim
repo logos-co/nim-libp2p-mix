@@ -5,7 +5,7 @@
 
 import std/strutils
 import chronos, metrics, results, stew/byteutils
-import libp2p/peerid
+import libp2p/[protocodec, peerid]
 import
   libp2p_mix/[padding, mix_message, mix_protocol, mix_node, serialization, mix_metrics]
 import ./tools/[unittest, crypto]
@@ -23,7 +23,7 @@ suite "mix_message_tests":
   test "serialize_and_deserialize_mix_message":
     let
       message = "Hello World!"
-      codec = "/test/codec/1.0.0"
+      codec = ProtoCodec("/test/codec/1.0.0")
       mixMsg = MixMessage.init(message.toBytes(), codec)
 
     let serialized = mixMsg.serialize()
@@ -37,7 +37,7 @@ suite "mix_message_tests":
   test "serialize_empty_mix_message":
     let
       emptyMessage = ""
-      codec = "/test/codec/1.0.0"
+      codec = ProtoCodec("/test/codec/1.0.0")
       mixMsg = MixMessage.init(emptyMessage.toBytes(), codec)
 
     let serialized = mixMsg.serialize()
@@ -52,7 +52,7 @@ suite "mix_message_tests":
 
     for codecLen in [0, 1, 127, 128, 16_383]:
       let
-        codec = repeat('a', codecLen)
+        codec = ProtoCodec(repeat('a', codecLen))
         serialized = MixMessage.init(message, codec).serialize()
         deserialized =
           MixMessage.deserialize(serialized).expect("deserialization failed")
@@ -63,13 +63,13 @@ suite "mix_message_tests":
 
   test "serializedLen matches serialize across the varint boundary":
     for codecLen in [0, 1, 127, 128, 16_383]:
-      let codec = repeat('a', codecLen)
+      let codec = ProtoCodec(repeat('a', codecLen))
       for message in [newSeq[byte](), @[1.byte, 2, 3]]:
         check serializedLen(codec, message.len) ==
           MixMessage.init(message, codec).serialize().len
     # A codec of 16384 bytes needs a three byte length prefix. The size check
     # returns an error and does not serialize the codec.
-    check getMaxMessageSizeForCodec(repeat('a', 16_384)).isErr
+    check getMaxMessageSizeForCodec(ProtoCodec(repeat('a', 16_384))).isErr
 
   test "deserialize with empty data returns error":
     let res = MixMessage.deserialize(@[])
@@ -97,7 +97,7 @@ suite "mix_message_tests":
       res.error == "deserialization failed: not enough data"
 
   test "getMaxMessageSizeForCodec returns correct size":
-    let codec = "/test/1.0.0"
+    let codec = ProtoCodec("/test/1.0.0")
 
     let size0 = getMaxMessageSizeForCodec(codec, 0)
     check:
@@ -115,14 +115,14 @@ suite "mix_message_tests":
       size2.get() == size0.get() - 2 * surbOverhead
 
     # A longer codec should return a smaller max message size
-    let longCodec = "/test/with/a/much/longer/codec/name/1.0.0"
+    let longCodec = ProtoCodec("/test/with/a/much/longer/codec/name/1.0.0")
     let sizeLong = getMaxMessageSizeForCodec(longCodec, 0)
     check:
       sizeLong.get() < size0.get()
       sizeLong.get() == size0.get() - (longCodec.len - codec.len)
 
   test "getMaxMessageSizeForCodec errors when overhead exceeds capacity":
-    let codec = "/test/1.0.0"
+    let codec = ProtoCodec("/test/1.0.0")
 
     # Max SURBs that fit in payload:
     # (total size - codec overhead - SURB count byte) / SURB size
@@ -142,7 +142,7 @@ suite "mix_message_tests":
       let sent = waitFor mix.anonymizeLocalProtocolSend(
         newAsyncQueue[seq[byte]](),
         @[1.byte],
-        "/test/1.0.0",
+        ProtoCodec("/test/1.0.0"),
         MixDestination.init(other.peerId, other.multiAddr),
         0,
       )
@@ -169,7 +169,7 @@ suite "mix_message_tests":
     waitFor mix.start()
     defer:
       waitFor mix.stop()
-    let codec = "/test/1.0.0"
+    let codec = ProtoCodec("/test/1.0.0")
     let capacity = getMaxMessageSizeForCodec(codec, 1).get()
     let before = entryErrors("INVALID_SIZE")
     let other = MixNodeInfo.generateRandom(0, rng())
@@ -194,7 +194,7 @@ suite "mix_message_tests":
     waitFor mix.start()
     defer:
       waitFor mix.stop()
-    let codec = "/test/1.0.0"
+    let codec = ProtoCodec("/test/1.0.0")
     let capacity = getMaxMessageSizeForCodec(codec, 1).get()
     let invalidBefore = entryErrors("INVALID_SIZE")
     let lowPoolBefore = entryErrors("LOW_MIX_POOL")
@@ -219,7 +219,7 @@ suite "mix_message_tests":
     waitFor mix.start()
     defer:
       waitFor mix.stop()
-    let codec = "/" & 'x'.repeat(DataSize)
+    let codec = ProtoCodec("/") & 'x'.repeat(DataSize)
     check getMaxMessageSizeForCodec(codec).isErr
     let before = entryErrors("INVALID_SIZE")
     let other = MixNodeInfo.generateRandom(0, rng())

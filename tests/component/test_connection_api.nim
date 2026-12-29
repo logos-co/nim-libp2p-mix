@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, results
-import libp2p/[switch, builders]
+import libp2p/[protocodec, switch, builders]
 import libp2p_mix
 import libp2p_mix/mix_protocol
 
@@ -44,7 +44,7 @@ suite "Mix Protocol - Connection API":
 
     let conn = nodes[0].toConnection(
       destNode.toMixDestination(),
-      "/test/codec",
+      ProtoCodec("/test/codec"),
       MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
     )
 
@@ -73,7 +73,7 @@ suite "Mix Protocol - Connection API":
       discard await conn.readLp(1024)
 
   asyncTest "close wakes an indefinite pending read":
-    const TestCodec = "/test/close"
+    const TestCodec = ProtoCodec("/test/close")
     let nodes = await setupMixNodes(
       2, destReadBehavior = Opt.some((codec: TestCodec, callback: readLp(1024)))
     )
@@ -98,7 +98,7 @@ suite "Mix Protocol - Connection API":
       discard await readFut.wait(1.seconds)
 
   asyncTest "a write after a close fails":
-    const TestCodec = "/test/close"
+    const TestCodec = ProtoCodec("/test/close")
     let nodes = await setupMixNodes(2)
     startAndDeferStop(nodes)
 

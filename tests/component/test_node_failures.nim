@@ -6,6 +6,7 @@
 import chronos, metrics, results, stew/byteutils, sequtils, strutils, tables
 import
   libp2p/[
+    protocodec,
     protocols/ping,
     peerid,
     peerstore,
@@ -47,7 +48,7 @@ suite "Mix Protocol - Node Failures":
     ## 2 SURBs with separate paths.
     ## Stop a node from SURB[0]'s path after forward delivery.
     ## Reply must arrive via SURB[1].
-    const TestCodec = "/delayed-response/test/1.0.0"
+    const TestCodec = ProtoCodec("/delayed-response/test/1.0.0")
     const ReadLen = 1024
 
     let testPayload = "forward message".toBytes()
@@ -59,7 +60,7 @@ suite "Mix Protocol - Node Failures":
     let destProto = LPProtocol.new()
     destProto.codec = TestCodec
     destProto.handler = proc(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         received.complete(await conn.readLp(ReadLen))
@@ -75,10 +76,8 @@ suite "Mix Protocol - Node Failures":
     let (destNode, _) = await setupDestNode(destProto)
 
     # Force separate SURB paths: nodes[2..4] for SURB 0, nodes[5..7] for SURB 1
-    mock.surbPeerSets = @[
-      nodes[2 .. 4].mapIt(it.switch.peerInfo.peerId),
-      nodes[5 .. 7].mapIt(it.switch.peerInfo.peerId),
-    ]
+    mock.surbPeerSets =
+      @[nodes[2 .. 4].mapIt(it.switch.peerId), nodes[5 .. 7].mapIt(it.switch.peerId)]
 
     await startNodes(nodes)
     defer:
@@ -98,8 +97,7 @@ suite "Mix Protocol - Node Failures":
     check testPayload == await received.wait(10.seconds)
 
     # Stop a node from SURB[0]'s path
-    let nodeToStop =
-      nodes.filterIt(it.switch.peerInfo.peerId == mock.actualSurbPeers[0][0])[0]
+    let nodeToStop = nodes.filterIt(it.switch.peerId == mock.actualSurbPeers[0][0])[0]
     await nodeToStop.switch.stop()
 
     # Signal dest node to send reply — must arrive via SURB[1]
@@ -182,8 +180,8 @@ suite "Mix Protocol - Node Failures":
     )
 
     let (destNode, pingProto) = await setupDestNode(Ping.new(rng = rng()))
-    let destPeerId = destNode.peerInfo.peerId
-    let destAddr = destNode.peerInfo.addrs[0]
+    let destPeerId = destNode.peerId
+    let destAddr = destNode.peerAddrs[0]
     await stopDestNode(destNode)
 
     startAndDeferStop(nodes)
@@ -214,7 +212,7 @@ suite "Mix Protocol - Node Failures":
   asyncTest "reply timeout releases the SURB credentials":
     ## Destination never answers, so no reply can ever come back. readOnce
     ## must give up and drop the credentials rather than hold them.
-    const TestCodec = "/silent/test/1.0.0"
+    const TestCodec = ProtoCodec("/silent/test/1.0.0")
 
     let destProto = SilentProtocol.new(TestCodec)
     let nodes = await setupMixNodes(
@@ -264,7 +262,7 @@ suite "Mix Protocol - Node Failures":
   asyncTest "default reply connection uses one SURB, releases on close, and refuses a second write":
     ## Prompt reclamation well inside the store TTL, plus the single-exchange
     ## guard — both properties of one live connection, so one setup covers them.
-    const TestCodec = "/silent-2/test/1.0.0"
+    const TestCodec = ProtoCodec("/silent-2/test/1.0.0")
 
     let destProto = SilentProtocol.new(TestCodec)
     let nodes = await setupMixNodes(
@@ -366,7 +364,7 @@ suite "Mix Protocol - Node Failures":
 
     # Filter out the first hop
     let nodesToStop =
-      nodes[1 ..^ 1].filterIt(not sender.switch.isConnected(it.switch.peerInfo.peerId))
+      nodes[1 ..^ 1].filterIt(not sender.switch.isConnected(it.switch.peerId))
 
     # Stop hop 2 or exit
     await nodesToStop[0].switch.stop()
@@ -440,7 +438,7 @@ suite "Mix Protocol - Node Failures":
     let sent = await sender.anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       "test message".toBytes(),
-      "/test/1.0.0",
+      ProtoCodec("/test/1.0.0"),
       MixDestination.init(
         destination,
         MultiAddress.init("/ip4/127.0.0.1/tcp/4242").expect(
@@ -465,7 +463,7 @@ suite "Mix Protocol - Node Failures":
     let sent = await sender.anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       "test message".toBytes(),
-      "/test/1.0.0",
+      ProtoCodec("/test/1.0.0"),
       MixDestination.init(
         PeerId.random(rng()).expect("could not generate peerId"),
         MultiAddress.init("/ip4/127.0.0.1/tcp/4242").expect(
@@ -489,7 +487,7 @@ suite "Mix Protocol - Node Failures":
     let surb = sender.buildSurb(
       rng().generate(SURBIdentifier),
       PeerId.random(rng()).expect("could not generate peerId"),
-      nodes[1].switch.peerInfo.peerId,
+      nodes[1].switch.peerId,
     )
     check:
       surb.isErr
@@ -503,9 +501,7 @@ suite "Mix Protocol - Node Failures":
     let lowPoolBefore = errorCount("Entry/SURB", "LOW_MIX_POOL")
 
     let surb = sender.buildSurb(
-      rng().generate(SURBIdentifier),
-      nodes[2].switch.peerInfo.peerId,
-      nodes[1].switch.peerInfo.peerId,
+      rng().generate(SURBIdentifier), nodes[2].switch.peerId, nodes[1].switch.peerId
     )
     check:
       surb.isErr
@@ -553,7 +549,7 @@ suite "Mix Protocol - Node Failures":
     let node = nodes[0]
     await node.start()
     await node.stop()
-    discard node.nodePool.remove(nodes[1].switch.peerInfo.peerId)
+    discard node.nodePool.remove(nodes[1].switch.peerId)
 
     await node.start()
     defer:
@@ -568,11 +564,11 @@ suite "Mix Protocol - Node Failures":
       await node.switch.stop()
     check mix_pool_size.value == 2
 
-    discard node.nodePool.remove(nodes[1].switch.peerInfo.peerId)
+    discard node.nodePool.remove(nodes[1].switch.peerId)
     discard await node.anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       "test message".toBytes(),
-      "/test/1.0.0",
+      ProtoCodec("/test/1.0.0"),
       MixDestination.init(
         PeerId.random(rng()).expect("could not generate peerId"),
         MultiAddress.init("/ip4/127.0.0.1/tcp/4242").expect(
@@ -615,9 +611,7 @@ suite "Mix Protocol - Node Failures":
     startAndDeferStop(nodes)
 
     let conn = nodes[0]
-      .toConnection(
-        MixDestination.exitNode(nodes[1].switch.peerInfo.peerId), nrProto.codec
-      )
+      .toConnection(MixDestination.exitNode(nodes[1].switch.peerId), nrProto.codec)
       .expect("could not build connection")
     defer:
       await conn.close()
@@ -631,7 +625,7 @@ suite "Mix Protocol - Node Failures":
     ## The exit is the last hop of the path, so the sender needs a hop address
     ## for it.
     let nodes = await setupMixNodes(5)
-    discard nodes[0].switch.peerStore[AddressBook].del(nodes[1].switch.peerInfo.peerId)
+    discard nodes[0].switch.peerStore[AddressBook].del(nodes[1].switch.peerId)
     let invalidDestBefore = errorCount("Entry", "INVALID_DEST")
 
     let failure = await exitSendFailure(nodes)
@@ -651,8 +645,8 @@ suite "Mix Protocol - Node Failures":
       let sent = await sender.anonymizeLocalProtocolSend(
         newAsyncQueue[seq[byte]](),
         "test message".toBytes(),
-        "/test/1.0.0",
-        MixDestination.exitNode(nodes[1].switch.peerInfo.peerId),
+        ProtoCodec("/test/1.0.0"),
+        MixDestination.exitNode(nodes[1].switch.peerId),
         0,
       )
       check sent.isOk
@@ -665,8 +659,8 @@ suite "Mix Protocol - Node Failures":
     let sent = await nodes[0].anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       "test message".toBytes(),
-      "/test/1.0.0",
-      MixDestination.exitNode(nodes[1].switch.peerInfo.peerId),
+      ProtoCodec("/test/1.0.0"),
+      MixDestination.exitNode(nodes[1].switch.peerId),
       0,
     )
     check sent.isOk
@@ -679,8 +673,8 @@ suite "Mix Protocol - Node Failures":
     let sent = await nodes[0].anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       "test message".toBytes(),
-      "/test/1.0.0",
-      MixDestination.exitNode(nodes[1].switch.peerInfo.peerId),
+      ProtoCodec("/test/1.0.0"),
+      MixDestination.exitNode(nodes[1].switch.peerId),
       0,
     )
     check:

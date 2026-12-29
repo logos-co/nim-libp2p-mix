@@ -11,7 +11,7 @@ import
   ]
 import libp2p/protocols/protocol
 import libp2p/stream/[connection, lpstream]
-import libp2p/[switch, multicodec, peeraddrpolicy, peerinfo, varint]
+import libp2p/[switch, multicodec, protocodec, peeraddrpolicy, peerinfo, varint]
 import libp2p/crypto/crypto
 import nimcrypto/utils # burnMem
 import libp2p/utils/heartbeat
@@ -25,9 +25,9 @@ when defined(enable_mix_benchmarks):
 logScope:
   topics = "mix_protocol"
 
-const MixProtocolID* = "/mix/1.0.0"
+const MixProtocolID* = ProtoCodec("/mix/1.0.0")
 
-const CoverTrafficCodec* = "/mix/cover/1.0.0"
+const CoverTrafficCodec* = ProtoCodec("/mix/cover/1.0.0")
   ## Reserved codec for cover traffic packets. Cover packets use this codec
   ## so the exit node can identify and silently discard returning cover traffic.
 
@@ -61,7 +61,7 @@ func isCoverTraffic*(msg: MixMessage): bool =
 ## anonymize messages without modifying their core protocol behavior.
 type
   MixDelivery* = object
-    service*: string
+    service*: ProtoCodec
     payload*: seq[byte]
 
   MixDeliveryHandler* =
@@ -93,9 +93,9 @@ type
     surbStore: SurbStore
       ## Reply credentials for SURBs this node has issued. Expires entries whose
       ## reply never arrives; see surb_store.nim.
-    deliveryHandlers: Table[string, MixDeliveryHandler]
+    deliveryHandlers: Table[ProtoCodec, MixDeliveryHandler]
     rawSurbReplyHandler: RawSurbReplyHandler
-    destReadBehaviors: TableRef[string, DestReadBehavior]
+    destReadBehaviors: TableRef[ProtoCodec, DestReadBehavior]
     connPool: Table[PeerId, Connection]
     dialing: Table[PeerId, tuple[dial: HopDial, addrs: seq[MultiAddress]]]
       ## The dial in flight for each hop. Concurrent callers of getConn await
@@ -133,7 +133,7 @@ func nodePool*(mixProto: MixProtocol): MixNodePool =
   mixProto.relayPool
 
 proc registerMixDeliveryHandler*(
-    mixProto: MixProtocol, service: string, handler: MixDeliveryHandler
+    mixProto: MixProtocol, service: ProtoCodec, handler: MixDeliveryHandler
 ): Result[void, string] =
   ## Handlers must handle their own recoverable errors. The callback's async
   ## effect type permits only CancelledError, which propagates to the owner.
@@ -144,12 +144,12 @@ proc registerMixDeliveryHandler*(
     return err("Mix delivery handler must not be nil")
 
   if mixProto.deliveryHandlers.hasKey(service):
-    return err("Mix delivery handler is already registered for service: " & service)
+    return err("Mix delivery handler is already registered for service: " & $service)
 
   mixProto.deliveryHandlers[service] = handler
   ok()
 
-proc unregisterMixDeliveryHandler*(mixProto: MixProtocol, service: string) =
+proc unregisterMixDeliveryHandler*(mixProto: MixProtocol, service: ProtoCodec) =
   mixProto.deliveryHandlers.del(service)
 
 proc registerRawSurbReplyHandler*(
@@ -172,11 +172,11 @@ proc registerRawSurbReplyHandler*(
 proc unregisterRawSurbReplyHandler*(mixProto: MixProtocol) =
   mixProto.rawSurbReplyHandler = nil
 
-proc hasDestReadBehavior*(mixProto: MixProtocol, codec: string): bool =
+proc hasDestReadBehavior*(mixProto: MixProtocol, codec: ProtoCodec): bool =
   return mixProto.destReadBehaviors.hasKey(codec)
 
 proc registerDestReadBehavior*(
-    mixProto: MixProtocol, codec: string, behavior: DestReadBehavior
+    mixProto: MixProtocol, codec: ProtoCodec, behavior: DestReadBehavior
 ) =
   mixProto.destReadBehaviors[codec] = behavior
 
@@ -315,7 +315,10 @@ proc removeClosedConnections(
     await noCancel allFutures(retiring.mapIt(it.cancelAndWait()))
 
 proc startDial(
-    mixProto: MixProtocol, pid: PeerId, addrs: seq[MultiAddress], codecs: seq[string]
+    mixProto: MixProtocol,
+    pid: PeerId,
+    addrs: seq[MultiAddress],
+    codecs: seq[ProtoCodec],
 ): HopDial =
   ## Start the one dial of `pid` that concurrent callers of `getConn` share, and
   ## keep it in `dialing` until it finishes.
@@ -336,7 +339,7 @@ proc getConn(
     mixProto: MixProtocol,
     pid: PeerId,
     addrs: seq[MultiAddress],
-    codecs: seq[string],
+    codecs: seq[ProtoCodec],
     failed: Connection = nil,
 ): Future[Connection] {.async: (raises: [DialFailedError, CancelledError]).} =
   ## Return the cached stream to `pid`, or the result of the one dial in flight.
@@ -380,7 +383,7 @@ proc writeLpWithRetry(
     c: Connection,
     pid: PeerId,
     addrs: seq[MultiAddress],
-    codecs: seq[string],
+    codecs: seq[ProtoCodec],
     payload: seq[byte],
 ) {.async: (raises: [DialFailedError, LPStreamError, CancelledError]).} =
   try:
@@ -394,7 +397,7 @@ proc writeLp(
     mixProto: MixProtocol,
     pid: PeerId,
     addrs: seq[MultiAddress],
-    codecs: seq[string],
+    codecs: seq[ProtoCodec],
     payload: seq[byte],
 ) {.async: (raises: [DialFailedError, LPStreamError, CancelledError]).} =
   let c = await mixProto.getConn(pid, addrs, codecs)
@@ -724,7 +727,7 @@ method handleMixMessages*(
 
     when defined(enable_mix_benchmarks):
       benchmarkLog "Exit",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         startTime,
         metadata,
         Opt.some(fromPeerId),
@@ -772,7 +775,7 @@ method handleMixMessages*(
 
     when defined(enable_mix_benchmarks):
       benchmarkLog "Reply",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         startTime,
         metadata,
         Opt.some(fromPeerId),
@@ -813,7 +816,7 @@ method handleMixMessages*(
 
     when defined(enable_mix_benchmarks):
       benchmarkLog "Intermediate",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         startTime,
         metadata,
         Opt.some(fromPeerId),
@@ -958,20 +961,20 @@ proc handleMixNodeConnection(
     let receivedBytes = await conn.readLp(maxWireSize)
     mixProto.spawnMixMessage(conn.peerId, receivedBytes, metadataBytes)
 
-proc payloadCapacity(codec: string, envelopeSize: int): Result[int, string] =
+proc payloadCapacity(codec: ProtoCodec, envelopeSize: int): Result[int, string] =
   let capacity = DataSize - serializedLen(codec, 0) - envelopeSize
   if capacity < 0:
     return err("cannot encode messages for this codec")
   ok(capacity)
 
-proc getMaxServicePayloadSize*(service: string): Result[int, string] =
+proc getMaxServicePayloadSize*(service: ProtoCodec): Result[int, string] =
   ## Maximum opaque payload accepted by the message-oriented send overloads.
   if service.len == 0:
     return err("Mix service must not be empty")
   payloadCapacity(service, 0)
 
 proc getMaxMessageSizeForCodec*(
-    codec: string, numberOfSurbs: uint8 = 0
+    codec: ProtoCodec, numberOfSurbs: uint8 = 0
 ): Result[int, string] =
   ## Computes the maximum payload size (in bytes) available for a message when encoded  
   ## with the given `codec`, optionally including space for the chosen number of surbs.  
@@ -1226,7 +1229,7 @@ proc sendPacket(
   when defined(enable_mix_benchmarks):
     if logConfig.logType == Entry:
       benchmarkLog "Sender",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         logConfig.startTime,
         logConfig.metadata,
         Opt.none(PeerId),
@@ -1280,7 +1283,7 @@ proc sendPacket(
   return ok()
 
 proc buildMessage(
-    msg: sink seq[byte], codec: string
+    msg: sink seq[byte], codec: ProtoCodec
 ): Result[Message, (string, string)] =
   let
     mixMsg = MixMessage.init(move(msg), codec)
@@ -1340,7 +1343,7 @@ proc sendLocal(
     mixProto: MixProtocol,
     incoming: AsyncQueue[seq[byte]],
     msg: sink seq[byte],
-    codec: string,
+    codec: ProtoCodec,
     destination: MixDestination,
     numSurbs: uint8,
     useLegacySurbEnvelope: bool,
@@ -1508,7 +1511,7 @@ proc sendInternal(
     mixProto: MixProtocol,
     incoming: AsyncQueue[seq[byte]],
     msg: sink seq[byte],
-    codec: string,
+    codec: ProtoCodec,
     destination: MixDestination,
     numSurbs: uint8,
     useLegacySurbEnvelope: bool,
@@ -1554,7 +1557,7 @@ proc sendSurbReply*(
       return err("could not obtain multiaddress from hop: " & $error)
 
   # Reply messages don't require an application codec: routing is determined by the SURB.
-  let message = buildMessage(move(msg), "").valueOr:
+  let message = buildMessage(move(msg), UnsetProtoCodec).valueOr:
     return err("could not build reply message: " & error[0])
 
   let sphinxPacket = useSURB(surb, message)
@@ -1582,7 +1585,7 @@ proc anonymizeLocalProtocolSend*(
     mixProto: MixProtocol,
     incoming: AsyncQueue[seq[byte]],
     msg: sink seq[byte],
-    codec: string,
+    codec: ProtoCodec,
     destination: MixDestination,
     numSurbs: uint8,
 ): Future[Result[Opt[SurbSession], string]] {.
@@ -1595,7 +1598,7 @@ proc anonymizeLocalProtocolSend*(
 proc send*(
     mixProto: MixProtocol,
     destination: MixDestination,
-    service: string,
+    service: ProtoCodec,
     payload: sink seq[byte],
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   ## Send one opaque payload to a service at a Mix destination. This operation
@@ -1617,7 +1620,7 @@ proc send*(
 proc send*(
     mixProto: MixProtocol,
     destination: MixPubInfo,
-    service: string,
+    service: ProtoCodec,
     payload: sink seq[byte],
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   ## Use the supplied address for the final hop. With key rotation enabled,
@@ -2104,8 +2107,8 @@ proc init*(
   mixProto.tagManager = tagManager
   mixProto.keyRing = keyRing
   mixProto.surbStore = store
-  mixProto.deliveryHandlers = initTable[string, MixDeliveryHandler]()
-  mixProto.destReadBehaviors = newTable[string, DestReadBehavior]()
+  mixProto.deliveryHandlers = initTable[ProtoCodec, MixDeliveryHandler]()
+  mixProto.destReadBehaviors = newTable[ProtoCodec, DestReadBehavior]()
 
   mixProto.spamProtection = spamProtection
   mixProto.delayStrategy = delayStrategy.valueOr:
@@ -2159,7 +2162,7 @@ proc init*(
 
   mixProto.codecs = @[MixProtocolID]
   mixProto.handler = proc(
-      conn: Connection, proto: string
+      conn: Connection, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     try:
       await mixProto.handleMixNodeConnection(conn)

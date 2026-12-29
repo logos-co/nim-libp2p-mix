@@ -8,7 +8,7 @@ import chronos, metrics, results, strformat
 import
   libp2p/
     [protocols/ping, peerid, multiaddress, switch, builders, crypto/crypto, crypto/secp]
-import libp2p/[connmanager, muxers/muxer, peeraddrpolicy, stream/connection]
+import libp2p/[protocodec, connmanager, muxers/muxer, peeraddrpolicy, stream/connection]
 import libp2p_mix
 import libp2p_mix/mix_protocol
 import libp2p_mix/spam_protection
@@ -39,7 +39,7 @@ proc createSwitch*(
 proc setupMixNode[T: MixProtocol](
     mixNodeInfo: MixNodeInfo,
     switch: Switch,
-    destReadBehavior: Opt[tuple[codec: string, callback: DestReadBehavior]],
+    destReadBehavior: Opt[tuple[codec: ProtoCodec, callback: DestReadBehavior]],
     spamProtectionRateLimit: Opt[int],
     delayStrategy: Opt[DelayStrategy] = Opt.none(DelayStrategy),
     hopBackoff: Duration = DefaultHopBackoff,
@@ -88,7 +88,7 @@ proc setupMixNode[T: MixProtocol](
 
 proc setupMixNodes*(
     numNodes: int,
-    destReadBehavior = Opt.none(tuple[codec: string, callback: DestReadBehavior]),
+    destReadBehavior = Opt.none(tuple[codec: ProtoCodec, callback: DestReadBehavior]),
     spamProtectionRateLimit = Opt.none(int),
     delayStrategy = Opt.none(DelayStrategy),
     hopBackoff: Duration = DefaultHopBackoff,
@@ -111,7 +111,7 @@ proc setupMixNodes*(
 
 proc setupMixNodesWithMock*(
     numNodes: int,
-    destReadBehavior = Opt.none(tuple[codec: string, callback: DestReadBehavior]),
+    destReadBehavior = Opt.none(tuple[codec: ProtoCodec, callback: DestReadBehavior]),
     delayStrategy = Opt.none(DelayStrategy),
 ): Future[tuple[nodes: seq[MixProtocol], mock: MockMixProtocol]] {.async.} =
   ## Like setupMixNodes, but the first node is a MockMixProtocol.
@@ -153,14 +153,14 @@ proc stopDestNode*(switch: Switch) {.async.} =
   await switch.stop()
 
 proc toMixDestination*(switch: Switch): MixDestination =
-  MixDestination.init(switch.peerInfo.peerId, switch.peerInfo.addrs[0])
+  MixDestination.init(switch.peerId, switch.peerAddrs[0])
 
 proc toMixDestination*(node: MixProtocol): MixDestination =
   node.switch.toMixDestination()
 
 ###
 
-const NoReplyProtocolCodec = "/test/1.0.0"
+const NoReplyProtocolCodec = ProtoCodec("/test/1.0.0")
 
 type ReceivedMessage* = object
   connPeerId*: PeerId
@@ -173,7 +173,9 @@ proc new*(T: typedesc[NoReplyProtocol]): NoReplyProtocol =
   let nrProto = NoReplyProtocol()
   nrProto.receivedMessages = newAsyncQueue[ReceivedMessage]()
 
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     try:
       let buffer = await conn.readLp(1024)
       await nrProto.receivedMessages.put(
@@ -198,13 +200,13 @@ type SilentProtocol* = ref object of LPProtocol
   receivedMessages*: AsyncQueue[ReceivedMessage]
   hold: Future[void]
 
-proc new*(T: typedesc[SilentProtocol], codec: string): SilentProtocol =
+proc new*(T: typedesc[SilentProtocol], codec: ProtoCodec): SilentProtocol =
   let proto = SilentProtocol(
     receivedMessages: newAsyncQueue[ReceivedMessage](), hold: newFuture[void]()
   )
 
   proc handler(
-      conn: Connection, protoId: string
+      conn: Connection, protoId: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     try:
       let buffer = await conn.readLp(1024)
@@ -227,7 +229,7 @@ proc release*(proto: SilentProtocol) =
   if not proto.hold.finished:
     proto.hold.complete()
 
-const EchoCodec = "/echo/test/1.0.0"
+const EchoCodec = ProtoCodec("/echo/test/1.0.0")
 const EchoMaxReadLen* = 1024
 
 type EchoProtocol* = ref object of LPProtocol
@@ -235,7 +237,9 @@ type EchoProtocol* = ref object of LPProtocol
 proc new*(T: typedesc[EchoProtocol]): EchoProtocol =
   let echoProto = EchoProtocol()
 
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     try:
       let request = await conn.readLp(EchoMaxReadLen)
       await conn.writeLp(request)

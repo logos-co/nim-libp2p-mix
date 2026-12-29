@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, results
-import libp2p/[peerid, multiaddress, switch, builders]
+import libp2p/[protocodec, peerid, multiaddress, switch, builders]
 import libp2p_mix
 import libp2p_mix/mix_protocol
 import libp2p_mix/cover_traffic
@@ -46,7 +46,7 @@ suite "Cover Traffic - Integration":
     let built = buildRes.get()
 
     check built.packet.len == PacketSize
-    check built.firstHopPeerId != node.switch.peerInfo.peerId
+    check built.firstHopPeerId != node.switch.peerId
 
     # Verify the packet can be deserialized as a valid Sphinx packet
     let sphinxPacket = SphinxPacket.deserialize(built.packet)
@@ -102,19 +102,19 @@ suite "Cover Traffic - Integration":
 
     # First send succeeds (claims 1 of 2 slots)
     let res1 = await nodes[0].anonymizeLocalProtocolSend(
-      incoming, @[1.byte], "/test/1.0.0", destNode.toMixDestination(), 0
+      incoming, @[1.byte], ProtoCodec("/test/1.0.0"), destNode.toMixDestination(), 0
     )
     check res1.isOk
 
     # Second send succeeds (claims 2 of 2 slots)
     let res2 = await nodes[0].anonymizeLocalProtocolSend(
-      incoming, @[2.byte], "/test/1.0.0", destNode.toMixDestination(), 0
+      incoming, @[2.byte], ProtoCodec("/test/1.0.0"), destNode.toMixDestination(), 0
     )
     check res2.isOk
 
     # Third send fails — slots exhausted
     let res3 = await nodes[0].anonymizeLocalProtocolSend(
-      incoming, @[3.byte], "/test/1.0.0", destNode.toMixDestination(), 0
+      incoming, @[3.byte], ProtoCodec("/test/1.0.0"), destNode.toMixDestination(), 0
     )
     check res3.isErr
     check res3.error == "No slots available in current epoch"
@@ -122,7 +122,7 @@ suite "Cover Traffic - Integration":
     # Epoch reset unblocks
     ct.onEpochChange(2)
     let res4 = await nodes[0].anonymizeLocalProtocolSend(
-      incoming, @[4.byte], "/test/1.0.0", destNode.toMixDestination(), 0
+      incoming, @[4.byte], ProtoCodec("/test/1.0.0"), destNode.toMixDestination(), 0
     )
     check res4.isOk
 
@@ -147,7 +147,7 @@ suite "Cover Traffic - Integration":
     # Only 2 nodes exist, so the pool cannot satisfy PathLength.
     for _ in 0 ..< 3:
       let res = await nodes[0].anonymizeLocalProtocolSend(
-        incoming, @[1.byte], "/test/1.0.0", destNode.toMixDestination(), 0
+        incoming, @[1.byte], ProtoCodec("/test/1.0.0"), destNode.toMixDestination(), 0
       )
       check res.isErr
 
@@ -420,7 +420,11 @@ suite "Cover Traffic - Integration":
 
     let incoming = newAsyncQueue[seq[byte]]()
     let sendRes = await nodes[0].anonymizeLocalProtocolSend(
-      incoming, @[1.byte, 2, 3], "/test/1.0.0", destNode.toMixDestination(), 0
+      incoming,
+      @[1.byte, 2, 3],
+      ProtoCodec("/test/1.0.0"),
+      destNode.toMixDestination(),
+      0,
     )
     check sendRes.isOk
 

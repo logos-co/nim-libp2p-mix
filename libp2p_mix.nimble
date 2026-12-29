@@ -10,8 +10,9 @@ skipDirs = @["examples", "tests"]
 entryPoints = @["examples/mix_ping.nim"]
 
 requires "nim >= 2.2.6",
-  "libp2p >= 2.5.0", "chronicles >= 0.12.3", "chronos >= 4.2.2", "metrics >= 0.2.2",
-  "nimcrypto >= 0.6.0", "stew >= 0.4.2", "results", "unittest2"
+  "https://github.com/vacp2p/nim-libp2p#c9616b41aa80ae43cfa2d47b6f8da02b58859faa",
+  "chronicles >= 0.12.3", "chronos >= 4.2.2", "metrics >= 0.2.2", "nimcrypto >= 0.6.0",
+  "stew >= 0.4.2", "results", "unittest2"
 
 import os, strutils
 

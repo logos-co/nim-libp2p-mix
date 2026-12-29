@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, results, sequtils
-import libp2p/[protocols/ping, switch]
+import libp2p/[protocodec, protocols/ping, switch]
 import libp2p_mix
 import libp2p_mix/[curve25519, delay_strategy, key_rotation, mix_protocol, surb_store]
 
@@ -13,7 +13,7 @@ import ../utils
 
 proc setupKeyRotationNodes(
     numNodes: int,
-    destReadBehavior = Opt.none(tuple[codec: string, callback: DestReadBehavior]),
+    destReadBehavior = Opt.none(tuple[codec: ProtoCodec, callback: DestReadBehavior]),
     config = KeyRotationConfig.init().expect("default config"),
     senderSurbStore: SurbStore = nil,
 ): tuple[nodes: seq[MixProtocol], rings: seq[MixKeyRing], infos: seq[MixPubInfo]] =
@@ -286,7 +286,7 @@ suite "Mix Protocol - Key Rotation":
     let (nodes, _, _) = setupKeyRotationNodes(5, config = config)
     startAndDeferStop(nodes)
     var built = nodes[0]
-      .createSurb(MixDestination.exitNode(nodes[4].switch.peerInfo.peerId))
+      .createSurb(MixDestination.exitNode(nodes[4].switch.peerId))
       .expectMove("plug-in SURB")
     defer:
       built.credential.wipe()

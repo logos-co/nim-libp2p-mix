@@ -87,7 +87,7 @@ let mixNodeInfo = initMixNodeInfo(
 let mix = MixProtocol.new(mixNodeInfo, switch)
 
 # Optional: configure how the exit layer reads payloads for a given codec
-mix.registerDestReadBehavior("/your/proto/1.0.0", readLp(maxSize = -1))
+mix.registerDestReadBehavior(ProtoCodec("/your/proto/1.0.0"), readLp(maxSize = -1))
 
 # Optional: bootstrap the node pool
 for bootstrapNode in bootstrapNodes:
@@ -103,7 +103,7 @@ await mix.start()
 # other libp2p connection.
 let conn = mix.toConnection(
   MixDestination.init(targetPeerId, targetMultiAddr),
-  codec = "/your/proto/1.0.0",
+  codec = ProtoCodec("/your/proto/1.0.0"),
   MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(1.byte)),
 ).valueOr:
   return err(error)
@@ -213,7 +213,7 @@ one byte (`42`), and only the requester retains the reply credential.
 import chronos, results
 import libp2p_mix
 
-const Service = "/example/ping/1.0.0"
+const Service = ProtoCodec("/example/ping/1.0.0")
 
 proc installPing(responder: MixProtocol) =
   let handler: MixDeliveryHandler = proc(

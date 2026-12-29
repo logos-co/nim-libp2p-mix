@@ -5,7 +5,7 @@
 
 import std/[importutils, sequtils, tables]
 import chronos, results
-import libp2p/[protocols/protocol, switch, peerid, multiaddress]
+import libp2p/[protocodec, protocols/protocol, switch, peerid, multiaddress]
 import libp2p_mix
 import
   libp2p_mix/[mix_protocol, mix_node, cover_traffic, delay_strategy, spam_protection]
@@ -19,7 +19,9 @@ const ReplyParams = MixParameters(expectReply: Opt.some(true), numSurbs: Opt.som
 proc halfOpenHandler(release: AsyncEvent): LPProtoHandler =
   ## Reads each stream to its end but keeps its own side open until `release`
   ## fires.
-  return proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  return proc(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     try:
       await conn.readUntilEnd()
       await release.wait()
@@ -27,7 +29,7 @@ proc halfOpenHandler(release: AsyncEvent): LPProtoHandler =
       await conn.close()
 
 proc exchange(
-    sender: MixProtocol, destination: MixDestination, codec: string, value: byte
+    sender: MixProtocol, destination: MixDestination, codec: ProtoCodec, value: byte
 ) {.async.} =
   let conn = sender.toConnection(destination, codec, ReplyParams).expect("connection")
   defer:
@@ -141,8 +143,8 @@ suite "Hop stream cache":
       release.fire()
     let sender = nodes[0]
     sender.hopDrainTimeout = 100.milliseconds
-    let hopPeerId = nodes[1].switch.peerInfo.peerId
-    let hopAddr = nodes[1].switch.peerInfo.addrs[0]
+    let hopPeerId = nodes[1].switch.peerId
+    let hopAddr = nodes[1].switch.peerAddrs[0]
 
     check (await sender.sendCoverPacket(hopPeerId, hopAddr, @[1.byte])).isOk
     let stream = sender.connPool[hopPeerId]
@@ -190,7 +192,7 @@ suite "Hop stream cache":
     let sending = node.anonymizeLocalProtocolSend(
       newAsyncQueue[seq[byte]](),
       @[1.byte],
-      "/test/1.0.0",
+      ProtoCodec("/test/1.0.0"),
       MixDestination.init(destination.peerId, destination.multiAddr),
       0,
     )
