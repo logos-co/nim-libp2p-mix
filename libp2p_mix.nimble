@@ -10,7 +10,7 @@ skipDirs = @["examples", "tests"]
 entryPoints = @["examples/mix_ping.nim"]
 
 requires "nim >= 2.2.6",
-  "https://github.com/vacp2p/nim-libp2p#5e41829f051a6547a5fb90c4c63999536337c33a",
+  "https://github.com/vacp2p/nim-libp2p#c9616b41aa80ae43cfa2d47b6f8da02b58859faa",
   "chronicles >= 0.12.3", "chronos >= 4.2.2", "metrics >= 0.2.2", "nimcrypto >= 0.6.0",
   "stew >= 0.4.2", "results", "unittest2"
 
