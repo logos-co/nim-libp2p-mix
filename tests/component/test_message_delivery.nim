@@ -60,12 +60,12 @@ suite "Mix Protocol - Message Delivery":
     check data == receivedMsg.data
 
     # assert anonymity of the sender
-    let sender = nodes[0].switch.peerInfo.peerId
-    let destination = destNode.peerInfo.peerId
+    let sender = nodes[0].switch.peerId
+    let destination = destNode.peerId
     check:
       receivedMsg.connPeerId != sender
       receivedMsg.connPeerId != destination
-      receivedMsg.connPeerId in nodes.mapIt(it.switch.peerInfo.peerId)
+      receivedMsg.connPeerId in nodes.mapIt(it.switch.peerId)
 
   asyncTest "multiple sequential messages on same connection":
     let nodes = await setupMixNodes(10)
@@ -119,8 +119,8 @@ suite "Mix Protocol - Message Delivery":
     # With 20 messages and 9 eligible nodes,
     # random selection must produce at least 3 distinct exit nodes.
     # Sender must never be exit and destination must never be exit.
-    let sender = nodes[0].switch.peerInfo.peerId
-    let destination = destNode.peerInfo.peerId
+    let sender = nodes[0].switch.peerId
+    let destination = destNode.peerId
     check:
       exitNodes.len >= 3
       sender notin exitNodes
@@ -139,7 +139,7 @@ suite "Mix Protocol - Message Delivery":
 
     let conn = nodes[0]
       .toConnection(
-        MixDestination.exitNode(destNode.switch.peerInfo.peerId),
+        MixDestination.exitNode(destNode.switch.peerId),
         pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )
@@ -177,7 +177,7 @@ suite "Mix Protocol - Message Delivery":
 
     let conn = nodes[0]
       .toConnection(
-        MixDestination.exitNode(destNode.switch.peerInfo.peerId),
+        MixDestination.exitNode(destNode.switch.peerId),
         codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )

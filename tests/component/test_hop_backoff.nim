@@ -46,7 +46,7 @@ proc firstHopFailed(
     newAsyncQueue[seq[byte]](),
     @[1.byte],
     TestCodec,
-    MixDestination.exitNode(exit.switch.peerInfo.peerId),
+    MixDestination.exitNode(exit.switch.peerId),
     0,
   )
   if res.isErr and failure in res.error:
@@ -99,7 +99,7 @@ suite "Hop backoff":
     let later = await nodes[0].firstHopFailures(nodes[5], 30)
     check later == 0
     # The cover path draws its first node with the same filter.
-    let coverSelected = await nodes[0].coverSelects(nodes[4].switch.peerInfo.peerId, 40)
+    let coverSelected = await nodes[0].coverSelects(nodes[4].switch.peerId, 40)
     check not coverSelected
 
   asyncTest "a send succeeds when its later hops need a backed off hop":
@@ -132,7 +132,7 @@ suite "Hop backoff":
       newAsyncQueue[seq[byte]](),
       @[1.byte],
       TestCodec,
-      MixDestination.exitNode(nodes[4].switch.peerInfo.peerId),
+      MixDestination.exitNode(nodes[4].switch.peerId),
       0,
     )
     check:
@@ -141,7 +141,7 @@ suite "Hop backoff":
 
     # The cover path picks its first node with the same filter, and once the exit
     # is out of the pool all of its candidates are backed off.
-    discard nodes[0].nodePool.remove(nodes[4].switch.peerInfo.peerId)
+    discard nodes[0].nodePool.remove(nodes[4].switch.peerId)
     let lowPoolBefore = errorCount("Cover", "LOW_MIX_POOL")
     let cover = await nodes[0].buildCoverPacket(0)
     check:
@@ -207,8 +207,8 @@ suite "Hop backoff":
     let (plain, _) = await setupDestNode(NoReplyProtocol.new())
     defer:
       await stopDestNode(plain)
-    let peerId = plain.peerInfo.peerId
-    let address = plain.peerInfo.addrs[0]
+    let peerId = plain.peerId
+    let address = plain.peerAddrs[0]
     let (_, mixPubKey) = generateKeyPair().expect("mix key pair")
     nodes[0].nodePool.add(
       MixPubInfo.init(peerId, address, mixPubKey, plain.peerInfo.publicKey.skkey)
@@ -245,7 +245,7 @@ suite "Hop backoff":
     await startNodes(nodes)
     defer:
       await stopNodes(nodes)
-    let target = nodes[3].switch.peerInfo.peerId
+    let target = nodes[3].switch.peerId
     nodes[0].switch.peerStore[AddressBook].set(
       target, @[closedPortAddress()], AddressConfidence.Infinite
     )

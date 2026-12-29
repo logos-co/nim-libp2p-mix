@@ -46,7 +46,7 @@ suite "Cover Traffic - Integration":
     let built = buildRes.get()
 
     check built.packet.len == PacketSize
-    check built.firstHopPeerId != node.switch.peerInfo.peerId
+    check built.firstHopPeerId != node.switch.peerId
 
     # Verify the packet can be deserialized as a valid Sphinx packet
     let sphinxPacket = SphinxPacket.deserialize(built.packet)

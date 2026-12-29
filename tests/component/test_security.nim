@@ -21,8 +21,8 @@ suite "Mix Protocol - Security":
     let nodes = await setupMixNodes(2)
     startAndDeferStop(nodes)
 
-    let targetPeerId = nodes[1].switch.peerInfo.peerId
-    let targetAddr = nodes[1].switch.peerInfo.addrs[0]
+    let targetPeerId = nodes[1].switch.peerId
+    let targetAddr = nodes[1].switch.peerAddrs[0]
 
     # Dial the mix node directly
     let conn = await nodes[0].switch.dial(targetPeerId, @[targetAddr], @[MixProtocolID])
@@ -65,7 +65,7 @@ suite "Mix Protocol - Security":
 
     # Replay: send the exact same bytes to the mock again (who is the sender doesn't matter)
     let rawConn = await nodes[1].switch.dial(
-      mock.switch.peerInfo.peerId, @[mock.switch.peerInfo.addrs[0]], @[MixProtocolID]
+      mock.switch.peerId, @[mock.switch.peerAddrs[0]], @[MixProtocolID]
     )
     defer:
       await rawConn.close()

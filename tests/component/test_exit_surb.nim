@@ -40,7 +40,7 @@ proc setupExit(
     surbHoldTime = Opt.some(holdTime),
   )
   let destHop = Hop.init(
-    multiAddrToBytes(dest.peerInfo.peerId, dest.peerInfo.addrs[0]).expect("dest hop")
+    multiAddrToBytes(dest.peerId, dest.peerAddrs[0]).expect("dest hop")
   )
   (exit, dest, layer, destHop)
 

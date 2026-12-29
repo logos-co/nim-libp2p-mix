@@ -97,7 +97,7 @@ proc defaultExitDelivery() {.async.} =
   await switches.mapIt(it.start()).allFutures()
   await dest.start()
   for i in 0 ..< infos.len:
-    infos[i].multiAddr = switches[i].peerInfo.addrs[0]
+    infos[i].multiAddr = switches[i].peerAddrs[0]
     protos[i].setLocalMultiAddr(infos[i].multiAddr).expect("bound address")
   for i in 0 ..< infos.len:
     for j in 0 ..< infos.len:
@@ -107,7 +107,7 @@ proc defaultExitDelivery() {.async.} =
 
   let localDest = MixDestination.exitNode(infos[4].peerId)
   let externalDest =
-    MixDestination.forwardToAddr(dest.peerInfo.peerId, dest.peerInfo.addrs[0])
+    MixDestination.forwardToAddr(dest.peerId, dest.peerAddrs[0])
   doAssert await send(protos[0], localDest)
   doAssert await send(protos[0], externalDest)
   checkUntilTimeout:

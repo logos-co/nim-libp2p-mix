@@ -286,7 +286,7 @@ suite "Mix Protocol - Key Rotation":
     let (nodes, _, _) = setupKeyRotationNodes(5, config = config)
     startAndDeferStop(nodes)
     var built = nodes[0]
-      .createSurb(MixDestination.exitNode(nodes[4].switch.peerInfo.peerId))
+      .createSurb(MixDestination.exitNode(nodes[4].switch.peerId))
       .expectMove("plug-in SURB")
     defer:
       built.credential.wipe()

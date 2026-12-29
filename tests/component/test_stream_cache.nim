@@ -141,8 +141,8 @@ suite "Hop stream cache":
       release.fire()
     let sender = nodes[0]
     sender.hopDrainTimeout = 100.milliseconds
-    let hopPeerId = nodes[1].switch.peerInfo.peerId
-    let hopAddr = nodes[1].switch.peerInfo.addrs[0]
+    let hopPeerId = nodes[1].switch.peerId
+    let hopAddr = nodes[1].switch.peerAddrs[0]
 
     check (await sender.sendCoverPacket(hopPeerId, hopAddr, @[1.byte])).isOk
     let stream = sender.connPool[hopPeerId]

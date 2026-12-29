@@ -21,7 +21,7 @@ suite "Mix Protocol - Plug-in API":
     let sender = nodes[0]
     let destination = nodes[1]
     let forwardDestination = MixDestination.forwardToAddr(
-      destination.switch.peerInfo.peerId,
+      destination.switch.peerId,
       destination.localMixPubInfo().expect("local mix info").multiAddr,
     )
 
@@ -33,7 +33,7 @@ suite "Mix Protocol - Plug-in API":
     let nodes = await setupMixNodes(5)
     let sender = nodes[0]
     let destination = nodes[^1]
-    let destinationId = destination.switch.peerInfo.peerId
+    let destinationId = destination.switch.peerId
     let fallbackProto = NoReplyProtocol.new()
     destination.switch.mount(fallbackProto)
 
@@ -108,7 +108,7 @@ suite "Mix Protocol - Plug-in API":
     let nodes = await setupMixNodes(5)
     let sender = nodes[0]
     let destination = nodes[^1]
-    let mixDestination = MixDestination.exitNode(destination.switch.peerInfo.peerId)
+    let mixDestination = MixDestination.exitNode(destination.switch.peerId)
     let recoveredPayloads = newAsyncQueue[seq[byte]]()
 
     var created = sender.createSurb(mixDestination).expectMove("could not create SURB")
@@ -164,7 +164,7 @@ suite "Mix Protocol - Plug-in API":
 
     let conn = sender
       .toConnection(
-        MixDestination.exitNode(destination.switch.peerInfo.peerId),
+        MixDestination.exitNode(destination.switch.peerId),
         pingProto.codec,
         MixParameters(expectReply: Opt.some(true), numSurbs: Opt.some(byte(1))),
       )

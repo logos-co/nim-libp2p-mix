@@ -153,7 +153,7 @@ proc stopDestNode*(switch: Switch) {.async.} =
   await switch.stop()
 
 proc toMixDestination*(switch: Switch): MixDestination =
-  MixDestination.init(switch.peerInfo.peerId, switch.peerInfo.addrs[0])
+  MixDestination.init(switch.peerId, switch.peerAddrs[0])
 
 proc toMixDestination*(node: MixProtocol): MixDestination =
   node.switch.toMixDestination()

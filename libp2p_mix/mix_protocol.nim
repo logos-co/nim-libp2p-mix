@@ -724,7 +724,7 @@ method handleMixMessages*(
 
     when defined(enable_mix_benchmarks):
       benchmarkLog "Exit",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         startTime,
         metadata,
         Opt.some(fromPeerId),
@@ -772,7 +772,7 @@ method handleMixMessages*(
 
     when defined(enable_mix_benchmarks):
       benchmarkLog "Reply",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         startTime,
         metadata,
         Opt.some(fromPeerId),
@@ -813,7 +813,7 @@ method handleMixMessages*(
 
     when defined(enable_mix_benchmarks):
       benchmarkLog "Intermediate",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         startTime,
         metadata,
         Opt.some(fromPeerId),
@@ -1226,7 +1226,7 @@ proc sendPacket(
   when defined(enable_mix_benchmarks):
     if logConfig.logType == Entry:
       benchmarkLog "Sender",
-        mixProto.switch.peerInfo.peerId,
+        mixProto.switch.peerId,
         logConfig.startTime,
         logConfig.metadata,
         Opt.none(PeerId),
