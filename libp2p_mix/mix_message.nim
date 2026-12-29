@@ -26,7 +26,7 @@ proc serialize*(mixMsg: MixMessage): seq[byte] =
 
   var buf = newSeqUninit[byte](serializedLen(mixMsg.codec, mixMsg.message.len))
   buf[0 ..< vbytes.len] = vbytes.toOpenArray()
-  buf[vbytes.len ..< vbytes.len + mixMsg.codec.len] = ($mixMsg.codec).toBytes()
+  buf[vbytes.len ..< vbytes.len + mixMsg.codec.len] = mixMsg.codec.toBytes()
   buf[vbytes.len + mixMsg.codec.len ..< buf.len] = mixMsg.message
   buf
 
@@ -49,7 +49,7 @@ proc deserialize*(
 
   ok(
     T(
-      codec: ProtoCodec(string.fromBytes(data[varintLen ..< varintLen + codecLen])),
+      codec: ProtoCodec.fromBytes(data[varintLen ..< varintLen + codecLen]),
       message: data[varintLen + codecLen ..< data.len],
     )
   )
