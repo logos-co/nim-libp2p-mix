@@ -401,8 +401,7 @@ proc failWrites(node: MixProtocol) =
   ## after the first failure, and the write to that stream fails too.
   let switch = node.switch
   switch.dialer = FailingDialer.new(
-    switch.peerId, switch.connManager, switch.peerStore, switch.transports,
-    switch.ms,
+    switch.peerId, switch.connManager, switch.peerStore, switch.transports, switch.ms
   )
 
 proc redirectForwards(nodes: seq[MixProtocol], server: HoldingServer) {.async.} =

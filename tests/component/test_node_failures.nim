@@ -75,10 +75,8 @@ suite "Mix Protocol - Node Failures":
     let (destNode, _) = await setupDestNode(destProto)
 
     # Force separate SURB paths: nodes[2..4] for SURB 0, nodes[5..7] for SURB 1
-    mock.surbPeerSets = @[
-      nodes[2 .. 4].mapIt(it.switch.peerId),
-      nodes[5 .. 7].mapIt(it.switch.peerId),
-    ]
+    mock.surbPeerSets =
+      @[nodes[2 .. 4].mapIt(it.switch.peerId), nodes[5 .. 7].mapIt(it.switch.peerId)]
 
     await startNodes(nodes)
     defer:
@@ -98,8 +96,7 @@ suite "Mix Protocol - Node Failures":
     check testPayload == await received.wait(10.seconds)
 
     # Stop a node from SURB[0]'s path
-    let nodeToStop =
-      nodes.filterIt(it.switch.peerId == mock.actualSurbPeers[0][0])[0]
+    let nodeToStop = nodes.filterIt(it.switch.peerId == mock.actualSurbPeers[0][0])[0]
     await nodeToStop.switch.stop()
 
     # Signal dest node to send reply — must arrive via SURB[1]
@@ -503,9 +500,7 @@ suite "Mix Protocol - Node Failures":
     let lowPoolBefore = errorCount("Entry/SURB", "LOW_MIX_POOL")
 
     let surb = sender.buildSurb(
-      rng().generate(SURBIdentifier),
-      nodes[2].switch.peerId,
-      nodes[1].switch.peerId,
+      rng().generate(SURBIdentifier), nodes[2].switch.peerId, nodes[1].switch.peerId
     )
     check:
       surb.isErr
@@ -615,9 +610,7 @@ suite "Mix Protocol - Node Failures":
     startAndDeferStop(nodes)
 
     let conn = nodes[0]
-      .toConnection(
-        MixDestination.exitNode(nodes[1].switch.peerId), nrProto.codec
-      )
+      .toConnection(MixDestination.exitNode(nodes[1].switch.peerId), nrProto.codec)
       .expect("could not build connection")
     defer:
       await conn.close()

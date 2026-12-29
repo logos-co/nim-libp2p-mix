@@ -78,8 +78,7 @@ proc mixPingSimulation() {.async: (raises: [Exception]).} =
   let senderIndex = 0
 
   info "Sending ping through mix network",
-    sender = switches[senderIndex].peerId,
-    destination = destNode.peerId
+    sender = switches[senderIndex].peerId, destination = destNode.peerId
 
   # Create a connection through the mix network
   let conn = mixProtos[senderIndex]

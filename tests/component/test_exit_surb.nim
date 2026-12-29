@@ -39,9 +39,8 @@ proc setupExit(
     behaviors,
     surbHoldTime = Opt.some(holdTime),
   )
-  let destHop = Hop.init(
-    multiAddrToBytes(dest.peerId, dest.peerAddrs[0]).expect("dest hop")
-  )
+  let destHop =
+    Hop.init(multiAddrToBytes(dest.peerId, dest.peerAddrs[0]).expect("dest hop"))
   (exit, dest, layer, destHop)
 
 suite "Exit SURB hold time":

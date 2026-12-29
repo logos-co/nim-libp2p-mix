@@ -106,8 +106,7 @@ proc defaultExitDelivery() {.async.} =
       protos[i].nodePool.add(infos[j].toMixPubInfo())
 
   let localDest = MixDestination.exitNode(infos[4].peerId)
-  let externalDest =
-    MixDestination.forwardToAddr(dest.peerId, dest.peerAddrs[0])
+  let externalDest = MixDestination.forwardToAddr(dest.peerId, dest.peerAddrs[0])
   doAssert await send(protos[0], localDest)
   doAssert await send(protos[0], externalDest)
   checkUntilTimeout:
